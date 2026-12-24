@@ -1,11 +1,12 @@
 # Agents
 
-Status as of December 2026, on Windows 11.
+Status as of December 2026. Real products were tried on Windows 11 only; the automated tests also
+pass on Linux and macOS.
 
 | Agent | Adapter | Status |
 |---|---|---|
 | Codex | `codex-sdk` | **Verified** with the real product: implementing (codex-cli 0.172, SDK 0.180) |
-| Claude | `claude-sdk` | **Verified** with the real product: reviewing (Claude Code 2.1.358) |
+| Claude | `claude-sdk` | **Verified** with the real product: implementing and reviewing (Claude Code 2.1.358) |
 | Freebuff, or any other tool or person | `manual` | **Verified** end to end: brief, resume, checks, approval |
 | `repo-map` Python worker | `worker` | **Verified** end to end |
 | OpenAI-compatible endpoints | `model` | Tested against a local mock server only; no real endpoint |
