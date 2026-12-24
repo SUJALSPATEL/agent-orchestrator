@@ -1,0 +1,37 @@
+# Security
+
+**The permission policy is a guard, not a sandbox.** Agents and your project's tests run as
+your user. Use a virtual machine or container for repositories or agents you do not trust.
+
+## What is protected
+
+- **Your branch.** Agents work in a worktree outside your repository. Integration needs your
+  approval, applies only to the exact content that was checked, and refuses to overwrite
+  uncommitted changes. The program never pushes.
+- **Reads and writes** are limited to the worktree, including through links. Files that look
+  like secrets and git metadata are refused.
+- **Commands** must be on the allow list. Pushing, history rewriting, publishing, privilege
+  changes and command substitution are always refused. Allowed commands such as `npm test`
+  still run whatever the project defines.
+- **Secrets.** Child processes do not get environment variables whose names look like secrets
+  unless listed in `pass_env`. Known secret values and common key formats are removed from
+  stored events, logs and diffs shown by the program. This cannot recognise every secret.
+- **Untrusted text.** Repository files, agent output and project settings cannot change the
+  policy. A project's `.router/config.toml` is ignored until you accept it.
+- **The local API** listens on 127.0.0.1 only, requires a random token created at each start,
+  and checks the `Host` and `Origin` headers against attacks from websites. The dashboard
+  address contains the token: do not share it.
+
+There is no telemetry. Repository contents go only to agents you enabled.
+
+## Differences between agents
+
+The policy checks each tool call of Claude and of the built-in model agent. Codex is
+limited by its own sandbox instead. ACP agents and custom workers are limited only as far as
+they ask.
+
+## Where data is kept
+
+Runs, prompts, agent output and test output are stored unencrypted in the data directory
+(`router config path`). `router clean` removes worktrees; delete the data directory to remove
+everything.

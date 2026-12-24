@@ -1,0 +1,105 @@
+# Configuration
+
+Settings are TOML, merged key by key in this order:
+
+1. [built-in defaults](../crates/router-core/src/defaults.toml)
+2. your global file (`router config path` prints where it is)
+3. `.router/config.toml` in the repository, **only after** you accept it with
+   `router config trust`. It must be accepted again whenever it changes, because it can
+   define commands to run.
+
+Unknown keys are errors, so typing mistakes are noticed. `ROUTER_CONFIG_DIR` and
+`ROUTER_DATA_DIR` move the global file and the data. `ROUTER_LOG=debug` prints diagnostics.
+
+## Agents
+
+```toml
+[agents.codex]
+enabled = true            # allows repository contents to be sent to it
+model = "..."             # optional; otherwise the agent's own default
+cost_tier = "subscription" # free, subscription, low, medium, high
+strength = 4              # 1 to 5, used for ranking
+roles = ["implementer"]   # optional restriction
+```
+
+Roles are `explorer`, `planner`, `implementer`, `debugger`, `reviewer`, `summariser` and
+`general`. [Agents](agents.md) describes each adapter.
+
+## Model providers
+
+Any OpenAI-compatible endpoint can power the built-in agent:
+
+```toml
+[providers.agentrouter]
+base_url = "https://your-endpoint.example/v1"
+api_key_env = "AGENTROUTER_API_KEY"   # the variable's name, never the key
+
+[agents.deepseek]
+adapter = "model"
+provider = "agentrouter"
+model = "the-model-id-your-endpoint-uses"
+enabled = true
+cost_tier = "low"
+
+[pricing."the-model-id-your-endpoint-uses"]   # optional; without it, cost is "unknown"
+input_per_mtok = 0.0
+output_per_mtok = 0.0
+```
+
+A local Ollama server works the same way, without a key:
+`base_url = "http://127.0.0.1:11434/v1"`. The model must support tool calls. Further
+provider keys: `timeout_secs`, `streaming`, `tools`, `headers`, `extra_body`.
+
+## Checks
+
+```toml
+[verify]
+setup = [["npm", "ci"]]        # a new worktree has no installed dependencies
+commands = [["npm", "test"]]   # all must pass
+```
+
+Without `commands`, tests of Rust, Go, Node and pytest projects are detected. With no checks
+at all, a run is clearly marked as unverified. `router init --project` writes this file.
+
+## Profiles
+
+```toml
+default_profile = "mine"
+
+[profiles.mine]
+description = "Cheap, always reviewed"
+explore = "auto"          # never, auto, always
+plan = "auto"
+plan_approval = "auto"
+review = "always"
+max_repairs = 2           # after failed checks
+max_review_repairs = 1    # after requested changes
+cost_weight = 2.0         # higher prefers cheaper agents
+avoid = ["claude"]        # unless named explicitly or in escalation
+escalation = ["claude"]   # one last attempt when repairs are used up
+max_cost_usd = 3.0
+
+[profiles.mine.roles]
+implementer = ["codex", "deepseek"]   # best first
+```
+
+`auto` depends on the task's estimated complexity and risk.
+
+## Limits and permissions
+
+```toml
+[limits]
+agent_timeout_secs = 1800
+test_timeout_secs = 900
+max_agents_per_step = 3
+max_cost_usd = 5.0     # no new agent step starts above this known cost
+
+[permissions]
+shell = true
+network = false
+allow_commands = ["cargo test", "npm test"]   # replaces the default list
+deny_commands = ["npm run deploy"]            # added to the built-in denials
+```
+
+A cost limit can only count costs that are known. Subscription use and unpriced models do
+not count towards it.
