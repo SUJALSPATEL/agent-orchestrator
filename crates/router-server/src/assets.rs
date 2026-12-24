@@ -6,7 +6,7 @@ use axum::{
 };
 
 #[derive(rust_embed::Embed)]
-#[folder = "$CARGO_MANIFEST_DIR/../../dashboard/dist"]
+#[folder = "../../dashboard/dist"]
 #[allow_missing = true]
 struct Dashboard;
 
@@ -43,4 +43,24 @@ pub(crate) async fn serve(uri: Uri) -> Response {
     }
     // Any other address is a page of the single-page application.
     asset("index.html").unwrap_or_else(|| Html(MISSING).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `allow_missing` would otherwise hide a wrong folder.
+    #[tokio::test]
+    async fn a_built_dashboard_is_included() {
+        let built = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../dashboard/dist/index.html"
+        );
+        assert_eq!(
+            std::path::Path::new(built).exists(),
+            Dashboard::get("index.html").is_some()
+        );
+        let missing = serve(Uri::from_static("/assets/none.js")).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
 }
