@@ -1,0 +1,274 @@
+//! Per-step, per-test and per-decision records.
+
+use crate::{Result, Store, StoreError, from_millis, millis, parse_uuid};
+use chrono::{DateTime, Utc};
+use router_core::{Cost, Role, Usage, handoff::Review};
+use serde::{Deserialize, Serialize};
+use sqlx::{Row, sqlite::SqliteRow};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    /// Handed to a person.
+    HandedOff,
+}
+
+impl StepStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::HandedOff => "handed_off",
+        }
+    }
+    fn parse(text: &str) -> Result<Self> {
+        [
+            Self::Running,
+            Self::Succeeded,
+            Self::Failed,
+            Self::Cancelled,
+            Self::HandedOff,
+        ]
+        .into_iter()
+        .find(|s| s.as_str() == text)
+        .ok_or_else(|| StoreError::Invalid(format!("step status '{text}'")))
+    }
+}
+
+/// One agent working in one role.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepRecord {
+    pub id: Uuid,
+    pub run_id: Uuid,
+    pub role: Role,
+    pub agent: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub status: StepStatus,
+    pub started_at: DateTime<Utc>,
+    pub duration_ms: Option<u64>,
+    pub usage: Usage,
+    pub cost: Cost,
+    pub tool_calls: u32,
+    pub session_id: Option<String>,
+    pub output: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestRecord {
+    /// Which pass through the test phase this belongs to, from 1.
+    pub attempt: u32,
+    pub command: String,
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionRecord {
+    pub gate: String,
+    pub approved: bool,
+    pub comment: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+fn signed(n: Option<u64>) -> Option<i64> {
+    n.map(|n| i64::try_from(n).unwrap_or(i64::MAX))
+}
+fn unsigned(n: Option<i64>) -> Option<u64> {
+    n.and_then(|n| u64::try_from(n).ok())
+}
+
+impl Store {
+    /// Inserts the step, or replaces it once it has finished.
+    pub async fn save_step(&self, step: &StepRecord) -> Result<()> {
+        let redact = |text: &Option<String>| text.as_ref().map(|t| self.redactor.redact(t));
+        sqlx::query(
+            "INSERT OR REPLACE INTO steps (id, run_id, role, agent, provider, model, status, started_at,
+                duration_ms, input_tokens, output_tokens, cached_tokens, cost_kind, cost_usd, tool_calls,
+                session_id, output, error)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(step.id.to_string())
+        .bind(step.run_id.to_string())
+        .bind(step.role.as_str())
+        .bind(&step.agent)
+        .bind(&step.provider)
+        .bind(&step.model)
+        .bind(step.status.as_str())
+        .bind(millis(step.started_at))
+        .bind(signed(step.duration_ms))
+        .bind(signed(step.usage.input_tokens))
+        .bind(signed(step.usage.output_tokens))
+        .bind(signed(step.usage.cached_tokens))
+        .bind(step.cost.label())
+        .bind(step.cost.usd())
+        .bind(step.tool_calls)
+        .bind(&step.session_id)
+        .bind(redact(&step.output))
+        .bind(redact(&step.error))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn steps(&self, run_id: Uuid) -> Result<Vec<StepRecord>> {
+        sqlx::query("SELECT * FROM steps WHERE run_id = ? ORDER BY started_at, rowid")
+            .bind(run_id.to_string())
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(read_step)
+            .collect()
+    }
+
+    /// Marks steps left running by a process that died.
+    pub async fn fail_orphaned_steps(&self, run_id: Uuid) -> Result<()> {
+        sqlx::query(
+            "UPDATE steps SET status = 'failed', error = 'interrupted: the router process stopped'
+             WHERE run_id = ? AND status = 'running'",
+        )
+        .bind(run_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn save_test(&self, run_id: Uuid, test: &TestRecord) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO test_results (run_id, attempt, command, passed, exit_code, timed_out,
+                duration_ms, stdout, stderr, at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(run_id.to_string())
+        .bind(test.attempt)
+        .bind(self.redactor.redact(&test.command))
+        .bind(test.passed)
+        .bind(test.exit_code)
+        .bind(test.timed_out)
+        .bind(signed(Some(test.duration_ms)))
+        .bind(self.redactor.redact(&test.stdout))
+        .bind(self.redactor.redact(&test.stderr))
+        .bind(millis(Utc::now()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn tests(&self, run_id: Uuid) -> Result<Vec<TestRecord>> {
+        sqlx::query("SELECT * FROM test_results WHERE run_id = ? ORDER BY id")
+            .bind(run_id.to_string())
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(TestRecord {
+                    attempt: row.try_get("attempt")?,
+                    command: row.try_get("command")?,
+                    passed: row.try_get("passed")?,
+                    exit_code: row.try_get("exit_code")?,
+                    timed_out: row.try_get("timed_out")?,
+                    duration_ms: unsigned(row.try_get("duration_ms")?).unwrap_or(0),
+                    stdout: row.try_get("stdout")?,
+                    stderr: row.try_get("stderr")?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn save_review(&self, run_id: Uuid, review: &Review) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO reviews (run_id, verdict, findings, data, at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(run_id.to_string())
+        .bind(review.verdict.as_str())
+        .bind(i64::try_from(review.findings.len()).unwrap_or(i64::MAX))
+        .bind(self.encode(review)?)
+        .bind(millis(Utc::now()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn save_decision(
+        &self,
+        run_id: Uuid,
+        gate: &str,
+        approved: bool,
+        comment: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO decisions (run_id, gate, approved, comment, at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(run_id.to_string())
+        .bind(gate)
+        .bind(approved)
+        .bind(comment.map(|c| self.redactor.redact(c)))
+        .bind(millis(Utc::now()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn decisions(&self, run_id: Uuid) -> Result<Vec<DecisionRecord>> {
+        sqlx::query("SELECT * FROM decisions WHERE run_id = ? ORDER BY id")
+            .bind(run_id.to_string())
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(DecisionRecord {
+                    gate: row.try_get("gate")?,
+                    approved: row.try_get("approved")?,
+                    comment: row.try_get("comment")?,
+                    at: from_millis(row.try_get("at")?),
+                })
+            })
+            .collect()
+    }
+}
+
+fn read_step(row: &SqliteRow) -> Result<StepRecord> {
+    let usd: Option<f64> = row.try_get("cost_usd")?;
+    let cost = match (row.try_get::<String, _>("cost_kind")?.as_str(), usd) {
+        ("reported", Some(usd)) => Cost::Reported { usd },
+        ("estimated", Some(usd)) => Cost::Estimated { usd },
+        ("subscription", _) => Cost::Subscription,
+        _ => Cost::Unknown,
+    };
+    Ok(StepRecord {
+        id: parse_uuid(&row.try_get::<String, _>("id")?)?,
+        run_id: parse_uuid(&row.try_get::<String, _>("run_id")?)?,
+        role: row
+            .try_get::<String, _>("role")?
+            .parse()
+            .map_err(StoreError::Invalid)?,
+        agent: row.try_get("agent")?,
+        provider: row.try_get("provider")?,
+        model: row.try_get("model")?,
+        status: StepStatus::parse(&row.try_get::<String, _>("status")?)?,
+        started_at: from_millis(row.try_get("started_at")?),
+        duration_ms: unsigned(row.try_get("duration_ms")?),
+        usage: Usage {
+            input_tokens: unsigned(row.try_get("input_tokens")?),
+            output_tokens: unsigned(row.try_get("output_tokens")?),
+            cached_tokens: unsigned(row.try_get("cached_tokens")?),
+        },
+        cost,
+        tool_calls: row.try_get("tool_calls")?,
+        session_id: row.try_get("session_id")?,
+        output: row.try_get("output")?,
+        error: row.try_get("error")?,
+    })
+}
