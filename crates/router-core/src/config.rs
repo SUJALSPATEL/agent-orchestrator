@@ -503,4 +503,25 @@ mod tests {
             assert_eq!(load(&text).is_ok(), ok, "{url}");
         }
     }
+
+    #[test]
+    fn documented_examples_are_valid() {
+        let guides = [
+            include_str!("../../../docs/configuration.md"),
+            include_str!("../../../docs/agents.md"),
+            include_str!("../../../workers/python/README.md"),
+        ];
+        for guide in guides {
+            let blocks = guide.replace('\r', "");
+            let examples: Vec<_> = blocks.split("```toml\n").skip(1).collect();
+            assert!(!examples.is_empty());
+            // Together, because examples of one page build on each other.
+            let mut merged = toml::Table::new();
+            for example in examples {
+                let text = example.split("```").next().unwrap_or_default();
+                merge(&mut merged, parse_table("example", text).unwrap());
+            }
+            Config::load(&[("guide".into(), merged.to_string())]).unwrap();
+        }
+    }
 }

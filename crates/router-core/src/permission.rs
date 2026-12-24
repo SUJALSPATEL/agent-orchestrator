@@ -172,6 +172,9 @@ impl std::fmt::Display for Action {
 impl PermissionPolicy {
     pub fn decide(&self, action: &Action, workspace: &Path, may_write: bool) -> Decision {
         match action {
+            Action::Read { path } | Action::Write { path } if is_secret_file(path) => {
+                Decision::Deny(format!("'{}' may contain secrets", path.display()))
+            }
             Action::Read { path } => match resolve_inside(workspace, path) {
                 Ok(_) => Decision::Allow("inside the workspace".into()),
                 Err(e) => Decision::Deny(e),
@@ -186,7 +189,7 @@ impl PermissionPolicy {
                 Ok(_) => Decision::Allow("inside the workspace".into()),
                 Err(e) => Decision::Deny(e),
             },
-            Action::Shell { command } => self.decide_shell(command, may_write),
+            Action::Shell { command } => self.decide_shell(command, workspace, may_write),
             Action::Network { .. } if self.network => Decision::Allow("network is enabled".into()),
             Action::Network { .. } => {
                 Decision::Deny("network access is disabled (permissions.network)".into())
@@ -195,7 +198,7 @@ impl PermissionPolicy {
         }
     }
 
-    fn decide_shell(&self, command: &str, may_write: bool) -> Decision {
+    fn decide_shell(&self, command: &str, workspace: &Path, may_write: bool) -> Decision {
         if self.shell == ShellMode::Deny {
             return Decision::Deny("shell access is disabled (permissions.shell)".into());
         }
@@ -243,9 +246,79 @@ impl PermissionPolicy {
                     words.iter().take(3).copied().collect::<Vec<_>>().join(" ")
                 ));
             }
+            if let Some(problem) = unsafe_argument(words, workspace) {
+                return Decision::Deny(problem);
+            }
         }
         Decision::Allow("on the command allowlist".into())
     }
+}
+
+/// Options that make otherwise harmless programs run others or write files.
+/// Git accepts abbreviated options, so these are prefixes.
+const UNSAFE_OPTIONS: &[(&str, &[&str])] = &[
+    ("git", &["--ext", "--ou", "--op", "-O"]),
+    ("rg", &["--pre", "--hostname-bin"]),
+];
+
+/// Finds an argument with which an allowed command would leave the workspace.
+fn unsafe_argument(words: &[&str], workspace: &Path) -> Option<String> {
+    for (program, options) in UNSAFE_OPTIONS {
+        if starts_with_rule(words, program)
+            && let Some(word) = words[1..].iter().find(|word| {
+                let word = word.trim_matches(['"', '\'']);
+                options.iter().any(|option| word.starts_with(option))
+            })
+        {
+            return Some(format!("{program} may not be used with '{word}'"));
+        }
+    }
+    // `dir /b` is an option, not a path.
+    let switches = starts_with_rule(words, "dir");
+    for word in &words[1..] {
+        let word: String = word.chars().filter(|c| !matches!(c, '"' | '\'')).collect();
+        if has_variable(&word) {
+            return Some(format!(
+                "'{word}' contains a variable, which cannot be checked"
+            ));
+        }
+        // Paths can also be attached to options: `--file=/x` and `-f/x`.
+        let value = word.split_once('=').map(|(_, value)| value);
+        let attached = word.strip_prefix('-').and_then(|w| w.get(1..));
+        for path in [Some(word.as_str()), value, attached].into_iter().flatten() {
+            let as_path = Path::new(path);
+            if is_secret_file(as_path) {
+                return Some(format!("'{path}' may contain secrets"));
+            }
+            let leaves = path.starts_with('~')
+                || as_path.has_root()
+                || path.split(['/', '\\']).any(|part| part == "..")
+                || path.as_bytes().get(1) == Some(&b':');
+            let switch = switches && path.starts_with('/') && path.len() <= 3;
+            if leaves
+                && !switch
+                && (path.starts_with('~') || resolve_inside(workspace, as_path).is_err())
+            {
+                return Some(format!("'{word}' is outside the workspace"));
+            }
+        }
+    }
+    None
+}
+
+/// `$HOME`, `${HOME}`, `$env:HOME` or `%USERPROFILE%`.
+fn has_variable(word: &str) -> bool {
+    let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '{');
+    let shell = word
+        .match_indices('$')
+        .any(|(i, _)| word[i + 1..].starts_with(name));
+    let parts: Vec<&str> = word.split('%').collect();
+    // `%h%s` is a git format; names of variables are longer.
+    let cmd = parts.len() > 2
+        && parts[1..parts.len() - 1]
+            .iter()
+            .any(|p| p.len() > 3 && p.chars().all(name));
+    shell || cmd
 }
 
 fn starts_with_rule(words: &[&str], rule: &str) -> bool {
@@ -269,6 +342,26 @@ fn starts_with_rule(words: &[&str], rule: &str) -> bool {
             name == expected
         })
     })
+}
+
+/// Files that commonly hold credentials, judged by name alone.
+pub fn is_secret_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    let example = ["example", "sample", "template"]
+        .iter()
+        .any(|word| name.ends_with(word));
+    let env = name == ".env" || name.starts_with(".env.");
+    let known = matches!(
+        name.as_str(),
+        ".netrc" | "_netrc" | ".pgpass" | ".git-credentials" | "id_rsa" | "id_ed25519" | "id_ecdsa"
+    );
+    let extension = [".pem", ".pfx", ".p12", ".keystore", ".jks"]
+        .iter()
+        .any(|end| name.ends_with(end));
+    (env && !example) || known || extension
 }
 
 fn touches_git(relative: &Path) -> bool {
@@ -350,6 +443,72 @@ mod tests {
                 may_write,
             )
             .allowed()
+    }
+
+    #[test]
+    fn secret_files_are_refused_by_name() {
+        for name in [".env", "a/.ENV.production", "server.pem", "keys/id_rsa"] {
+            assert!(is_secret_file(Path::new(name)), "{name}");
+        }
+        for name in [".env.example", "environment.ts", "keyboard.rs", ".envrc.md"] {
+            assert!(!is_secret_file(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn allowed_commands_cannot_leave_the_workspace() {
+        let root = if cfg!(windows) {
+            r"C:\work\repo"
+        } else {
+            "/work/repo"
+        };
+        let run = |command: &str| {
+            let action = Action::Shell {
+                command: command.into(),
+            };
+            matches!(
+                crate::Config::load(&[]).unwrap().permissions.decide(
+                    &action,
+                    Path::new(root),
+                    true
+                ),
+                Decision::Allow(_)
+            )
+        };
+        for command in [
+            "cat src/main.rs",
+            "cat ./a/../b",
+            "git log --format=%h%s -5 main..HEAD",
+            "git diff HEAD~1 -- src",
+            "rg -n 'end$' src",
+            "git ls-files --exclude-standard",
+            "npm test 2>&1 | tail -20",
+        ] {
+            assert!(run(command), "{command}");
+        }
+        for command in [
+            "cat ~/.ssh/id_rsa",
+            "cat ../other/file",
+            "cat '../'other",
+            "cat /etc/passwd",
+            "cat $HOME/.npmrc",
+            "cat ${HOME}/x",
+            "type %USERPROFILE%\\.npmrc",
+            "grep -f/etc/passwd x",
+            "rg --file=/etc/passwd x",
+            "rg --pre=sh x",
+            "git grep -Osh x",
+            "git grep '--open-files-in-pager=sh' x",
+            "git diff --output=x",
+            "git log --ext-diff",
+            "cat .env",
+            "cat config/.env.local",
+        ] {
+            assert!(!run(command), "{command}");
+        }
+        if cfg!(windows) {
+            assert!(run("dir /b src") && run(r"cat C:\work\repo\a") && !run(r"cat C:\Users\x"));
+        }
     }
 
     #[test]

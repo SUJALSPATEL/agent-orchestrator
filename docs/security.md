@@ -8,9 +8,11 @@ your user. Use a virtual machine or container for repositories or agents you do 
 - **Your branch.** Agents work in a worktree outside your repository. Integration needs your
   approval, applies only to the exact content that was checked, and refuses to overwrite
   uncommitted changes. The program never pushes.
-- **Reads and writes** are limited to the worktree, including through links. Files that look
-  like secrets and git metadata are refused.
-- **Commands** must be on the allow list. Pushing, history rewriting, publishing, privilege
+- **Reads and writes** through file tools are limited to the worktree, including through
+  links. Files named like credentials (`.env`, `*.pem`, `id_rsa` and similar) and changes to
+  git metadata are refused.
+- **Commands** must be on the allow list and may not name paths outside the worktree, use
+  variables, or use options that start other programs. Pushing, history rewriting, publishing, privilege
   changes and command substitution are always refused. Allowed commands such as `npm test`
   still run whatever the project defines.
 - **Secrets.** Child processes do not get environment variables whose names look like secrets

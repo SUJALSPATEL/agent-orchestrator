@@ -95,7 +95,7 @@ max_agents_per_step = 3
 max_cost_usd = 5.0     # no new agent step starts above this known cost
 
 [permissions]
-shell = true
+shell = "allowlist"    # or "deny", or "allow": anything not explicitly denied
 network = false
 allow_commands = ["cargo test", "npm test"]   # replaces the default list
 deny_commands = ["npm run deploy"]            # added to the built-in denials
