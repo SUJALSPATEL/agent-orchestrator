@@ -179,7 +179,7 @@ export function RunPage({ id }: { id: string }) {
   });
   const run = detail.data?.run;
   // The diff only changes when the run moves on.
-  const [diffFor, showDiff] = [run?.workspace ? `${run.state}${run.updated_at}` : null, run && !run.answer];
+  const [diffFor, showDiff] = [run?.workspace && run.state !== "discovering" ? `${run.state}${run.updated_at}` : null, run && !run.answer];
   const diff = useResource<Diff>(diffFor && showDiff ? `/runs/${id}/diff?v=${encodeURIComponent(diffFor)}` : null);
   const files = useMemo(() => parseDiff(diff.data?.diff ?? ""), [diff.data]);
   const entries = useMemo(() => timeline(events), [events]);
