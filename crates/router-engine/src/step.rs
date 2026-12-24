@@ -8,7 +8,8 @@ use crate::{
 use router_agents::{AgentContext, AgentError, AgentEvent, AgentReport, AgentTask};
 use router_core::{
     Capability, Cost, CostTier, EventKind, Role,
-    config::Profile,
+    budget::{Budget, Spent},
+    config::{Adapter, Profile},
     routing::{self, Candidate, Query, RoutingError},
 };
 use router_store::{StepRecord, StepStatus};
@@ -37,7 +38,7 @@ impl Driver<'_> {
         let mut failed: Vec<String> = Vec::new();
         let mut last_error = String::new();
         for _ in 0..self.engine.config.limits.max_agents_per_step {
-            let budget = self.remaining_budget(&profile).await?;
+            let (budget, spent) = self.budget(&profile).await?;
             let route = match self.route(role, &profile, escalating, &failed).await? {
                 Ok(route) => route,
                 Err(_) if !failed.is_empty() => break,
@@ -64,7 +65,14 @@ impl Driver<'_> {
                 self.run.authors.push(agent.clone());
                 self.save().await?;
             }
-            let report = Box::pin(self.supervise(role, &agent, model, &prompt, budget)).await?;
+            let report = {
+                let places = self.places(&agent);
+                let tickets = self.occupy(&places).await?;
+                let limits = (budget.usd_left(&spent), budget.seconds_left(&spent));
+                let report = Box::pin(self.supervise(role, &agent, model, &prompt, limits)).await?;
+                self.vacate(tickets).await?;
+                report
+            };
             match report.result {
                 Ok(text) => {
                     return Ok(Done {
@@ -113,13 +121,21 @@ impl Driver<'_> {
             };
         }
         let history = self.engine.store.history(role).await?;
+        let today = self.engine.store.sessions_today().await?;
+        let used_up = |id: &String| {
+            let limit = self.engine.config.agents[id].max_sessions_per_day?;
+            (today.get(id).copied().unwrap_or(0) >= limit)
+                .then(|| format!("your limit of {limit} sessions per day is used up"))
+        };
         let candidates = self
             .probes
             .iter()
             .filter_map(|(id, probe)| {
                 let candidate = Candidate {
                     capabilities: self.engine.registry.get(id)?.capabilities(),
-                    unavailable: (!probe.available).then(|| probe.detail.clone()),
+                    unavailable: (!probe.available)
+                        .then(|| probe.detail.clone())
+                        .or_else(|| used_up(id)),
                     history: history.get(id).copied().unwrap_or_default(),
                 };
                 Some((id.clone(), candidate))
@@ -148,29 +164,52 @@ impl Driver<'_> {
         if profile.escalation.is_empty() || self.run.request.agent_for(Role::Debugger).is_some() {
             return Ok(false);
         }
+        let (budget, spent) = self.budget(profile).await?;
+        if let Some(near) = budget.nearly(&spent).first() {
+            self.warn(format!("Not escalating to another agent: near the {near}"))
+                .await?;
+            return Ok(false);
+        }
         Ok(self
             .route(Role::Debugger, profile, true, &[])
             .await?
             .is_ok())
     }
 
-    /// Money left under the strictest applicable limit.
-    async fn remaining_budget(&self, profile: &Profile) -> Phase<Option<f64>> {
-        let limits = [
-            self.engine.config.limits.max_cost_usd,
-            profile.max_cost_usd,
-            self.run.request.max_cost_usd,
-        ];
-        let Some(limit) = limits.into_iter().flatten().reduce(f64::min) else {
-            return Ok(None);
-        };
-        let spent = self.engine.store.run_cost(self.run.id).await?;
-        if spent >= limit {
-            return Err(Halt::Attention(format!(
-                "the cost limit was reached (${spent:.2} of ${limit:.2})"
-            )));
+    /// The limits of this run, unless one of them is used up.
+    async fn budget(&mut self, profile: &Profile) -> Phase<(Budget, Spent)> {
+        let limits = &self.engine.config.limits;
+        let budget = Budget::new(limits, profile, self.run.request.max_cost_usd);
+        let spent = self.engine.store.spent(self.run.id).await?;
+        if let Some(limit) = budget.exhausted(&spent) {
+            return Err(Halt::Attention(format!("the {limit} was reached")));
         }
-        Ok(Some(limit - spent))
+        for near in budget.nearly(&spent) {
+            // The numbers change; the name of the limit does not.
+            let name = near.split(" (").next().unwrap_or_default().to_string();
+            if self.warned.insert(name) {
+                self.warn(format!("This run is near its {near}")).await?;
+            }
+        }
+        Ok((budget, spent))
+    }
+
+    /// What a session of this agent takes a place of. Always in this order, so
+    /// that two runs cannot wait for each other.
+    fn places(&self, agent: &str) -> Vec<(String, u32)> {
+        let config = &self.engine.config;
+        let settings = &config.agents[agent];
+        let provider = settings.provider.as_ref().and_then(|id| {
+            let limit = config.providers.get(id)?.max_concurrent?;
+            Some((format!("provider {id}"), limit))
+        });
+        let own = settings
+            .max_concurrent
+            .map(|limit| (format!("agent {agent}"), limit));
+        // A person working on a brief occupies nothing here.
+        let any = (settings.adapter != Adapter::Manual)
+            .then(|| ("agents".into(), config.limits.max_concurrent_agents));
+        own.into_iter().chain(provider).chain(any).collect()
     }
 
     async fn supervise(
@@ -179,7 +218,7 @@ impl Driver<'_> {
         id: &str,
         model: Option<String>,
         prompt: &str,
-        budget: Option<f64>,
+        (usd_left, seconds_left): (Option<f64>, Option<u64>),
     ) -> Phase<AgentReport> {
         let engine = self.engine;
         let settings = &engine.config.agents[id];
@@ -237,7 +276,7 @@ impl Driver<'_> {
             may_write: role.writes(),
             model,
             resume_session,
-            max_cost_usd: budget,
+            max_cost_usd: usd_left,
         };
         let (sender, mut events) = unbounded_channel();
         let cancel = self.cancel.child_token();
@@ -252,7 +291,8 @@ impl Driver<'_> {
             policy: Arc::new(policy),
         };
         let started = Instant::now();
-        let limit = Duration::from_secs(engine.config.limits.agent_timeout_secs);
+        let allowed = engine.config.limits.agent_timeout_secs;
+        let limit = Duration::from_secs(allowed.min(seconds_left.unwrap_or(allowed)));
 
         let mut log = StepLog {
             driver: self,

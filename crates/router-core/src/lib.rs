@@ -4,6 +4,7 @@
 //! permission and workflow decisions can be tested exhaustively without agents,
 //! networks or a filesystem.
 
+pub mod budget;
 pub mod classify;
 pub mod config;
 pub mod domain;

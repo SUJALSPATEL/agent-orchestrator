@@ -37,6 +37,8 @@ export interface Run {
   assessment: { kind: string; complexity: string; risk: string; reasons: string[] } | null;
   workspace: { worktree: string; branch: string; target_branch: string | null } | null;
   plan: Plan | null;
+  /** Stages that should have taken place but could not, by role. */
+  skipped?: Partial<Record<Role, string>>;
   verified: boolean | null;
   verification: Verification | null;
   /** The change merged with newer commits of the target branch. */

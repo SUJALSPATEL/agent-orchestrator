@@ -9,6 +9,11 @@ python = "python"
 agent_timeout_secs = 1800
 test_timeout_secs = 900
 max_agents_per_step = 3
+warn_at = 0.8
+max_concurrent_runs = 4
+max_queued_runs = 50
+max_concurrent_agents = 4
+max_concurrent_checks = 2
 
 [verify]
 commands = []

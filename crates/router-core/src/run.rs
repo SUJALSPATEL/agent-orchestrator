@@ -98,6 +98,9 @@ pub struct RunRecord {
     pub plan: Option<Plan>,
     #[serde(default)]
     pub plan_feedback: Option<String>,
+    /// Stages that should have taken place but could not, and why.
+    #[serde(default)]
+    pub skipped: BTreeMap<Role, String>,
     #[serde(default)]
     pub repair: Option<RepairCause>,
     /// Automatic repairs since the last human decision.
@@ -154,6 +157,7 @@ impl RunRecord {
             exploration: None,
             plan: None,
             plan_feedback: None,
+            skipped: BTreeMap::new(),
             repair: None,
             test_repairs: 0,
             review_repairs: 0,

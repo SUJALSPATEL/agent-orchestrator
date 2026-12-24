@@ -1,6 +1,6 @@
 //! Operations on runs. Clients call these; none of them contain policy.
 
-use crate::driver::Driver;
+use crate::driver::{Driver, RUNS};
 use router_agents::Registry;
 use router_core::{
     Config, EventKind, Role, RunRecord, RunState,
@@ -111,6 +111,16 @@ impl Engine {
         }
         if self.config.enabled_agents().next().is_none() {
             return invalid("no agents are enabled; run `router init` first".into());
+        }
+        let limits = &self.config.limits;
+        let room = limits
+            .max_concurrent_runs
+            .saturating_add(limits.max_queued_runs);
+        if self.store.in_line(RUNS).await? >= room {
+            return invalid(format!(
+                "{} runs are already waiting (limits.max_queued_runs)",
+                limits.max_queued_runs
+            ));
         }
         let repo = Repo::discover(&request.repo).await?;
         repo.head().await?;

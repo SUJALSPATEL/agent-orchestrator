@@ -13,10 +13,10 @@ use router_core::{
     run::{RepairCause, WorkspaceInfo},
     verification::{ConcernKind, Stage, Status},
 };
-use router_store::{Heartbeat, LEASE_EXPIRY, Lease, StoreError};
+use router_store::{Heartbeat, LEASE_EXPIRY, Lease, StoreError, Ticket};
 use router_workspace::{GitError, Repo, process::End, verify};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -24,6 +24,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+
+/// Every run that is working has a place here.
+pub(crate) const RUNS: &str = "runs";
 
 /// Why a phase could not be completed.
 #[derive(Debug)]
@@ -51,6 +54,10 @@ pub(crate) struct Driver<'a> {
     pub probes: BTreeMap<String, Probe>,
     /// Dependencies installed in the checking worktree by this session.
     pub installed: Option<String>,
+    /// Limits already warned about in this session.
+    pub warned: BTreeSet<String>,
+    /// Whether this run has its place among those that may work.
+    admitted: bool,
 }
 
 impl<'a> Driver<'a> {
@@ -63,6 +70,8 @@ impl<'a> Driver<'a> {
             cancel,
             probes: BTreeMap::new(),
             installed: None,
+            warned: BTreeSet::new(),
+            admitted: false,
         }
     }
 
@@ -116,6 +125,10 @@ impl<'a> Driver<'a> {
 
     /// Phases are boxed: together their futures would overflow small stacks.
     async fn phase(&mut self) -> Phase {
+        // Integrating is short, and a person is waiting for it.
+        if !self.admitted && self.run.state != RunState::Integrating {
+            Box::pin(self.admit()).await?;
+        }
         match self.run.state {
             RunState::Created => Ok(self.go(RunState::Discovering, None).await?),
             RunState::Discovering => Box::pin(self.discover()).await,
@@ -130,6 +143,58 @@ impl<'a> Driver<'a> {
             // Not active, so the loop has already ended.
             _ => Ok(()),
         }
+    }
+
+    /// Waits until this run may start working.
+    async fn admit(&mut self) -> Phase {
+        let limits = &self.engine.config.limits;
+        let mut places = Vec::new();
+        if let Some(limit) = limits.max_runs_per_repo {
+            places.push((format!("repo {}", self.run.request.repo.display()), limit));
+        }
+        places.push((RUNS.to_string(), limits.max_concurrent_runs));
+        // Kept until the run pauses, when its lease is released.
+        self.occupy(&places).await?;
+        self.admitted = true;
+        Ok(())
+    }
+
+    /// Takes a place for each resource, waiting for those before to finish.
+    pub async fn occupy(&mut self, places: &[(String, u32)]) -> Phase<Vec<Ticket>> {
+        let store = &self.engine.store;
+        let mut tickets = Vec::new();
+        for (resource, limit) in places {
+            let ticket = store.queue(&self.lease, resource).await?;
+            let mut told = false;
+            loop {
+                let ahead = store.ahead(&ticket).await?;
+                if ahead < *limit {
+                    break;
+                }
+                if !told {
+                    told = true;
+                    self.event(EventKind::Note {
+                        message: format!(
+                            "Waiting: at most {limit} may use '{resource}' at once, and {ahead} came first"
+                        ),
+                    })
+                    .await?;
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    () = self.cancel.cancelled() => return Err(Halt::Cancelled),
+                }
+            }
+            tickets.push(ticket);
+        }
+        Ok(tickets)
+    }
+
+    pub async fn vacate(&self, tickets: Vec<Ticket>) -> Result<(), StoreError> {
+        for ticket in tickets {
+            self.engine.store.leave(&ticket).await?;
+        }
+        Ok(())
     }
 
     // ---- helpers -------------------------------------------------------
@@ -301,7 +366,8 @@ impl<'a> Driver<'a> {
             // Useful, but the planner can also read the repository itself.
             Err(Halt::Attention(why)) => {
                 self.warn(format!("Continuing without exploration: {why}"))
-                    .await?
+                    .await?;
+                self.run.skipped.insert(Role::Explorer, why);
             }
             Err(other) => return Err(other),
         }
@@ -321,10 +387,30 @@ impl<'a> Driver<'a> {
             ..self.brief()
         }
         .planner();
-        let done = self.agent(Role::Planner, prompt, false).await?;
-        self.run.plan = Some(Plan::parse(&done.text));
-        self.run.plan_feedback = None;
         let wants_approval = self.profile()?.wants_plan_approval(&self.assessment());
+        match self.agent(Role::Planner, prompt, false).await {
+            Ok(done) => {
+                self.run.plan = Some(Plan::parse(&done.text));
+                self.run.plan_feedback = None;
+                self.run.skipped.remove(&Role::Planner);
+            }
+            // Nobody to ask about a plan that does not exist, and nobody
+            // should start on something risky without one.
+            Err(Halt::Attention(why)) if wants_approval || feedback.is_some() => {
+                return Err(Halt::Attention(format!(
+                    "this task needs a plan that you approve, but there is none: {why}\nEnable an agent that can plan, or submit the task with a profile that does not require one"
+                )));
+            }
+            // The implementer can read the repository itself. That there was
+            // no plan is recorded, so that nobody assumes otherwise.
+            Err(Halt::Attention(why)) => {
+                self.warn(format!("Continuing without a plan: {why}"))
+                    .await?;
+                self.run.skipped.insert(Role::Planner, why);
+                return Ok(self.go(RunState::Implementing, None).await?);
+            }
+            Err(other) => return Err(other),
+        }
         let next = if wants_approval {
             RunState::AwaitingPlanApproval
         } else {

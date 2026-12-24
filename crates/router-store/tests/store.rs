@@ -191,7 +191,7 @@ async fn statistics_keep_reported_estimated_and_unknown_costs_apart() {
     );
     assert_eq!(row.input_tokens, 15);
     assert_eq!(stats.acceptance_rate, None);
-    assert_eq!(store.run_cost(r.id).await.unwrap(), 1.5);
+    assert_eq!(store.spent(r.id).await.unwrap().usd(), 1.5);
     let history = store.history(Role::Implementer).await.unwrap()["a"];
     assert_eq!((history.samples, history.successes), (3, 2));
 }

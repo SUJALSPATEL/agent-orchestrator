@@ -118,7 +118,21 @@ implementer = ["codex", "deepseek"]   # best first
 agent_timeout_secs = 1800
 test_timeout_secs = 900
 max_agents_per_step = 3
-max_cost_usd = 5.0     # no new agent step starts above this known cost
+
+# Per run. No new agent session starts once one of these is reached.
+max_cost_usd = 5.0         # known cost, charged and estimated together
+max_sessions = 8           # agent sessions; also limits subscriptions
+max_agent_minutes = 60
+max_input_tokens = 2_000_000
+max_output_tokens = 200_000
+warn_at = 0.8              # share of a limit from which to warn and not to escalate
+
+# Everything on this machine together. Others wait, first come, first served.
+max_concurrent_runs = 4
+max_runs_per_repo = 2      # no limit unless set
+max_queued_runs = 50       # more are refused
+max_concurrent_agents = 4
+max_concurrent_checks = 2
 
 [permissions]
 shell = "allowlist"    # or "deny", or "allow": anything not explicitly denied
@@ -129,5 +143,18 @@ deny_commands = ["npm run deploy"]            # added to the built-in denials
 
 The commands of `[verify]` are allowed as well, unless they are a single word.
 
-A cost limit can only count costs that are known. Subscription use and unpriced models do
-not count towards it.
+A cost or token limit can only count what agents report. Subscription use and unpriced
+models cost nothing here, so limit those by sessions or time. An agent can also have limits
+of its own, for example to leave some of a subscription's allowance for yourself:
+
+```toml
+[agents.codex]
+max_sessions_per_day = 20  # in the last 24 hours; other agents take over after that
+max_concurrent = 1
+```
+
+`max_concurrent` works for `[providers.<name>]` too. These are your limits: how much of an
+allowance the provider has left cannot be seen from here.
+
+If no agent can plan a task, it continues without a plan and says so. A high-risk task, or a
+profile with `plan_approval = "always"`, stops for you instead.

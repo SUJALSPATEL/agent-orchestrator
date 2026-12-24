@@ -181,10 +181,13 @@ impl Driver<'_> {
                 self.installed = Some(needs);
             }
         }
+        let limit = self.engine.config.limits.max_concurrent_checks;
+        let tickets = self.occupy(&[("checks".into(), limit)]).await?;
         let mut outcomes = Vec::new();
         for command in commands {
             outcomes.push(self.check(check, tree, stage, command).await?);
         }
+        self.vacate(tickets).await?;
         Ok(Staged {
             outcomes,
             setup_failed: false,

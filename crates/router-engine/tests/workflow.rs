@@ -374,3 +374,110 @@ async fn unverified_changes_are_labelled_and_bad_requests_are_refused_early() {
         assert!(engine.submit(bad).await.is_err());
     }
 }
+
+#[tokio::test]
+async fn without_a_planner_easy_work_continues_and_risky_work_waits_for_a_person() {
+    let world = World::new().await;
+    let cannot_plan = || {
+        Arc::new(scripted(|task, _| {
+            if task.role == Role::Planner {
+                return Err(AgentError::Failed("no plans today".into()));
+            }
+            write(task, "good\n");
+            Ok(APPROVE.into())
+        }))
+    };
+    let engine = world.engine(vec![cannot_plan()], "");
+    let run = world.run(&engine, world.request("Add pagination")).await;
+    assert_eq!(
+        run.state,
+        RunState::AwaitingFinalApproval,
+        "{:?}",
+        run.error
+    );
+    assert!(run.plan.is_none(), "no plan is made up");
+    assert!(run.skipped[&Role::Planner].contains("no plans today"));
+
+    let run = world
+        .run(&engine, world.request("Change password hashing"))
+        .await;
+    assert_eq!(run.state, RunState::NeedsAttention);
+    assert!(run.error.unwrap().contains("needs a plan"));
+}
+
+#[tokio::test]
+async fn sessions_are_limited_per_run_and_per_day_even_without_a_price() {
+    let world = World::new().await;
+    let engine = world.engine(
+        vec![Arc::new(capable())],
+        "[limits]\nmax_sessions = 2\n[profiles.test]\nplan = \"always\"\n",
+    );
+    let run = world.run(&engine, world.request("Add pagination")).await;
+    // Planned and implemented; the review would be the third.
+    let review = run.review.unwrap();
+    assert_eq!(review.verdict, Verdict::Inconclusive);
+    assert!(
+        review.summary.contains("session limit (2 of 2)"),
+        "{review:?}"
+    );
+
+    let (a, b) = (Arc::new(capable()), Arc::new(capable()));
+    let engine = world.engine(
+        vec![a.clone(), b.clone()],
+        "max_sessions_per_day = 1\n[profiles.test]\nplan = \"never\"\n",
+    );
+    // The limit is on `b`, the last agent table; `a` has worked above.
+    world.run(&engine, world.request("Add pagination")).await;
+    world.run(&engine, world.request("Add sorting")).await;
+    assert_eq!(b.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn runs_beyond_the_limit_wait_their_turn_and_can_be_cancelled() {
+    let world = World::new().await;
+    let limits = "[limits]\nmax_concurrent_runs = 1\nmax_queued_runs = 1\n[profiles.test]\nplan = \"never\"\n";
+    let stuck = Arc::new(Scripted {
+        hang: true,
+        ..capable()
+    });
+    let slow = world.engine(vec![stuck.clone()], limits);
+    let start = |engine: &router_engine::Engine, execution| {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.drive(execution, CancellationToken::new()).await })
+    };
+    let first = slow.submit(world.request("Add one")).await.unwrap();
+    let first_id = first.run.id;
+    let first = start(&slow, first);
+    while stuck.calls.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let agent = Arc::new(capable());
+    let engine = world.engine(vec![agent.clone()], limits);
+    let second = engine.submit(world.request("Add two")).await.unwrap();
+    let second_id = second.run.id;
+    let second = start(&engine, second);
+    let waiting = async |id| {
+        let events = world.store.events_after(0, Some(id), 500).await.unwrap();
+        events.iter().any(
+            |e| matches!(&e.kind, EventKind::Note { message } if message.starts_with("Waiting")),
+        )
+    };
+    while !waiting(second_id).await {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let refused = engine.submit(world.request("Add three")).await.unwrap_err();
+    assert!(refused.to_string().contains("already waiting"), "{refused}");
+    assert_eq!(agent.calls.load(Ordering::SeqCst), 0);
+
+    // Its place is free as soon as the first one stops.
+    engine.cancel(first_id).await.unwrap();
+    assert_eq!(first.await.unwrap().unwrap().state, RunState::Cancelled);
+    let run = second.await.unwrap().unwrap();
+    assert_eq!(
+        run.state,
+        RunState::AwaitingFinalApproval,
+        "{:?}",
+        run.error
+    );
+}

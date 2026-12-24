@@ -162,6 +162,7 @@ function Decision({ detail, reload }: { detail: RunDetail; reload: () => void })
           <p>{run.verified === true ? "All checks passed." : run.verification ? `Checks: ${run.verification.summary}.` : "Unverified: no checks were run."}{" "}
             Approving merges <code>{run.workspace?.branch}</code> into <code>{run.workspace?.target_branch ?? "a detached HEAD"}</code>.</p>
         )}
+        {Object.entries(run.skipped ?? {}).map(([role, why]) => <p key={role}><Badge tone="wait">No {role}</Badge> {why}</p>)}
         <label>Instructions, if you want changes<textarea rows={2} value={comment} onChange={(e) => setComment(e.target.value)} /></label>
         {doubtful && (
           <label className="check"><input type="checkbox" checked={accepted} onChange={(e) => setAccepted(e.target.checked)} />{" "}

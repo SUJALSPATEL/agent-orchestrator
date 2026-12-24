@@ -234,6 +234,10 @@ impl Session {
         {
             parts.push(render::clean(&plan.to_markdown()));
         } else {
+            parts.extend(run.skipped.iter().map(|(role, why)| {
+                let text = format!("No {role} took part: {}", render::clean(why));
+                render::paint(render::Tone::Warn, &text)
+            }));
             parts.push(match (&run.verification, run.verified) {
                 (Some(v), _) => render::verification(v),
                 (None, Some(true)) => render::paint(render::Tone::Good, "Checks passed."),

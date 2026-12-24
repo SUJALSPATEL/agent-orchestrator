@@ -56,6 +56,24 @@ pub struct Limits {
     pub max_agents_per_step: u32,
     /// Stop starting new agent steps once known cost reaches this amount.
     pub max_cost_usd: Option<f64>,
+    /// Tokens per run, counted as far as agents report them.
+    pub max_input_tokens: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+    /// Agent sessions per run. Also works for subscriptions.
+    pub max_sessions: Option<u32>,
+    /// Working time of all agents of a run together.
+    pub max_agent_minutes: Option<u64>,
+    /// Share of a limit from which to warn, and not to escalate any more.
+    pub warn_at: f64,
+    /// Runs working at the same time, in all programs together. Others wait
+    /// in the order they were started.
+    pub max_concurrent_runs: u32,
+    pub max_runs_per_repo: Option<u32>,
+    /// Runs that may wait; more are refused.
+    pub max_queued_runs: u32,
+    pub max_concurrent_agents: u32,
+    /// Test suites often use every processor by themselves.
+    pub max_concurrent_checks: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -97,6 +115,9 @@ pub struct ProviderConfig {
     /// Merged into every request body, for provider-specific options.
     #[serde(default)]
     pub extra_body: BTreeMap<String, serde_json::Value>,
+    /// Sessions of all agents using this provider at the same time.
+    #[serde(default)]
+    pub max_concurrent: Option<u32>,
 }
 
 fn default_provider_timeout() -> u64 {
@@ -154,6 +175,12 @@ pub struct AgentConfig {
     /// Adapter-specific settings, passed through unchanged.
     #[serde(default)]
     pub options: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub max_concurrent: Option<u32>,
+    /// A limit of your own, to keep some of a subscription's allowance. The
+    /// provider's real allowance cannot be seen from here.
+    #[serde(default)]
+    pub max_sessions_per_day: Option<u32>,
 }
 
 fn medium_tier() -> CostTier {
@@ -200,6 +227,7 @@ pub struct Profile {
     /// Weight of price against preference and strength when ranking.
     pub cost_weight: f64,
     pub max_cost_usd: Option<f64>,
+    pub max_sessions: Option<u32>,
     /// Preferred agents per role, best first.
     pub roles: BTreeMap<Role, Vec<String>>,
 }
@@ -218,6 +246,7 @@ impl Default for Profile {
             avoid: vec![],
             cost_weight: 1.0,
             max_cost_usd: None,
+            max_sessions: None,
             roles: BTreeMap::new(),
         }
     }
@@ -279,6 +308,20 @@ impl Config {
         if self.limits.max_agents_per_step == 0 {
             out.push("limits.max_agents_per_step must be at least 1".into());
         }
+        if !(0.0..=1.0).contains(&self.limits.warn_at) {
+            out.push("limits.warn_at must be between 0 and 1".into());
+        }
+        let l = &self.limits;
+        for (name, value) in [
+            ("max_concurrent_runs", Some(l.max_concurrent_runs)),
+            ("max_concurrent_agents", Some(l.max_concurrent_agents)),
+            ("max_concurrent_checks", Some(l.max_concurrent_checks)),
+            ("max_runs_per_repo", l.max_runs_per_repo),
+        ] {
+            if value == Some(0) {
+                out.push(format!("limits.{name} must be at least 1"));
+            }
+        }
         let bad_cost = |c: Option<f64>| c.is_some_and(|c| !c.is_finite() || c < 0.0);
         if bad_cost(self.limits.max_cost_usd) {
             out.push("limits.max_cost_usd must not be negative".into());
@@ -298,6 +341,9 @@ impl Config {
                     "providers.{id}: refusing to send an API key over plain http"
                 ));
             }
+            if p.max_concurrent == Some(0) {
+                out.push(format!("providers.{id}.max_concurrent must be at least 1"));
+            }
             if p.timeout_secs == 0 {
                 out.push(format!(
                     "providers.{id}.timeout_secs must be greater than zero"
@@ -316,6 +362,9 @@ impl Config {
         for (id, a) in &self.agents {
             if !(1..=5).contains(&a.strength) {
                 out.push(format!("agents.{id}.strength must be between 1 and 5"));
+            }
+            if a.max_concurrent == Some(0) {
+                out.push(format!("agents.{id}.max_concurrent must be at least 1"));
             }
             match (a.adapter, &a.provider) {
                 (Adapter::Model, None) => {

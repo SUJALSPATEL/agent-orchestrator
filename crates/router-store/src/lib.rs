@@ -8,9 +8,12 @@
 
 mod measure;
 mod records;
+mod slots;
 
 pub use measure::{AgentStats, CostRow, Stats};
 pub use records::{DecisionRecord, StepRecord, StepStatus, TestRecord};
+
+pub use slots::Ticket;
 
 use chrono::{DateTime, Utc};
 use router_core::{Event, EventKind, RunRecord, RunState, redact::Redactor};
@@ -24,7 +27,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// A lease not renewed for this long belongs to a dead process.
 pub const LEASE_EXPIRY: Duration = Duration::from_secs(20);
@@ -86,7 +89,7 @@ pub(crate) fn millis(at: DateTime<Utc>) -> i64 {
 pub(crate) fn from_millis(ms: i64) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(ms).unwrap_or_default()
 }
-fn lease_cutoff() -> i64 {
+pub(crate) fn lease_cutoff() -> i64 {
     millis(Utc::now()) - LEASE_EXPIRY.as_millis() as i64
 }
 
@@ -133,6 +136,11 @@ impl Store {
         }
         if version < 2 {
             sqlx::raw_sql(include_str!("schema_v2.sql"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        if version < 3 {
+            sqlx::raw_sql(include_str!("schema_v3.sql"))
                 .execute(&mut *tx)
                 .await?;
         }
@@ -325,6 +333,11 @@ impl Store {
         .await?
         .rows_affected();
         if taken == 1 {
+            // Places in line of the previous driver.
+            sqlx::query("DELETE FROM slots WHERE run_id = ?")
+                .bind(run_id.to_string())
+                .execute(&self.pool)
+                .await?;
             Ok(Lease { run_id, owner })
         } else {
             Err(StoreError::LeaseLost)
@@ -349,6 +362,10 @@ impl Store {
     }
 
     pub async fn release(&self, lease: &Lease) -> Result<()> {
+        sqlx::query("DELETE FROM slots WHERE owner = ?")
+            .bind(&lease.owner)
+            .execute(&self.pool)
+            .await?;
         sqlx::query("UPDATE runs SET owner = NULL, heartbeat_at = NULL WHERE id = ? AND owner = ?")
             .bind(lease.run_id.to_string())
             .bind(&lease.owner)

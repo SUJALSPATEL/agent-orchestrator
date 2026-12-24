@@ -2,7 +2,7 @@
 //! together, and steps without a price are counted instead of guessed.
 
 use crate::{Result, Store};
-use router_core::{Role, routing::History};
+use router_core::{Role, budget::Spent, routing::History};
 use serde::Serialize;
 use sqlx::{AssertSqlSafe, Row};
 use std::collections::BTreeMap;
@@ -116,13 +116,41 @@ impl Store {
             .collect()
     }
 
-    /// Known cost of a run so far, for budget enforcement.
-    pub async fn run_cost(&self, run_id: uuid::Uuid) -> Result<f64> {
-        let row = sqlx::query("SELECT total(cost_usd) FROM steps WHERE run_id = ?")
-            .bind(run_id.to_string())
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(row.try_get(0)?)
+    /// What a run has consumed so far, for budget enforcement.
+    pub async fn spent(&self, run_id: uuid::Uuid) -> Result<Spent> {
+        let row = sqlx::query(
+            "SELECT total(CASE WHEN cost_kind = 'reported' THEN cost_usd END) AS reported,
+                total(CASE WHEN cost_kind = 'estimated' THEN cost_usd END) AS estimated,
+                coalesce(sum(input_tokens), 0) AS input, coalesce(sum(output_tokens), 0) AS output,
+                count(*) AS sessions, coalesce(sum(duration_ms), 0) AS ms
+             FROM steps WHERE run_id = ?",
+        )
+        .bind(run_id.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        let count = |name: &str| -> Result<u64> {
+            Ok(u64::try_from(row.try_get::<i64, _>(name)?).unwrap_or(0))
+        };
+        Ok(Spent {
+            reported_usd: row.try_get("reported")?,
+            estimated_usd: row.try_get("estimated")?,
+            input_tokens: count("input")?,
+            output_tokens: count("output")?,
+            sessions: row.try_get("sessions")?,
+            agent_ms: count("ms")?,
+        })
+    }
+
+    /// Sessions of each agent in the last 24 hours.
+    pub async fn sessions_today(&self) -> Result<BTreeMap<String, u32>> {
+        let since = chrono::Utc::now().timestamp_millis() - 24 * 60 * 60 * 1000;
+        sqlx::query("SELECT agent, count(*) FROM steps WHERE started_at >= ? GROUP BY agent")
+            .bind(since)
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+            .collect()
     }
 
     /// Recent success per agent in a role, as input to routing.
