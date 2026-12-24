@@ -1,0 +1,371 @@
+//! Text output.
+
+use router_core::{Cost, EventKind, RunState, Usage, handoff::Review};
+use router_engine::doctor::{Check, Status};
+use router_store::{CostRow, RunView, Stats};
+use std::io::IsTerminal;
+
+/// Removes control characters: agent output must not be able to drive the
+/// terminal it is shown in.
+pub fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+pub enum Tone {
+    Good,
+    Bad,
+    Warn,
+    Dim,
+    Strong,
+}
+
+pub fn paint(tone: Tone, text: &str) -> String {
+    if !std::io::stdout().is_terminal() || std::env::var_os("NO_COLOR").is_some() {
+        return text.to_string();
+    }
+    let code = match tone {
+        Tone::Good => 32,
+        Tone::Bad => 31,
+        Tone::Warn => 33,
+        Tone::Dim => 2,
+        Tone::Strong => 1,
+    };
+    format!("\x1b[{code}m{text}\x1b[0m")
+}
+
+pub fn state(state: RunState) -> String {
+    let tone = match state {
+        RunState::Completed => Tone::Good,
+        RunState::Failed | RunState::NeedsAttention => Tone::Bad,
+        s if s.is_waiting() => Tone::Warn,
+        RunState::Cancelled | RunState::Rejected => Tone::Dim,
+        _ => Tone::Strong,
+    };
+    paint(tone, &state.as_str().replace('_', " "))
+}
+
+pub fn duration(ms: u64) -> String {
+    match ms / 1000 {
+        0 => format!("{ms}ms"),
+        s @ 1..60 => format!("{s}s"),
+        s => format!("{}m{:02}s", s / 60, s % 60),
+    }
+}
+
+pub fn cost(cost: Cost) -> String {
+    match cost {
+        Cost::Reported { usd } => format!("${usd:.4}"),
+        Cost::Estimated { usd } => format!("~${usd:.4} (estimate)"),
+        Cost::Subscription => "subscription".into(),
+        Cost::Unknown => "cost unknown".into(),
+    }
+}
+
+pub fn usage(usage: &Usage) -> String {
+    match (usage.input_tokens, usage.output_tokens) {
+        (None, None) => String::new(),
+        (input, output) => {
+            let show = |n: Option<u64>| n.map_or("?".into(), |n| n.to_string());
+            format!(", {} in / {} out tokens", show(input), show(output))
+        }
+    }
+}
+
+/// One line per event, or `None` for events not worth a line by themselves.
+pub fn event(kind: &EventKind) -> Option<String> {
+    Some(match kind {
+        EventKind::StateChanged { to, reason, .. } => {
+            let why = reason
+                .as_ref()
+                .map(|r| format!(" - {}", clean(r)))
+                .unwrap_or_default();
+            format!("{} {}{why}", paint(Tone::Strong, "==>"), state(*to))
+        }
+        EventKind::Classified { assessment: a } => {
+            format!(
+                "    {} task, {} complexity, {} risk",
+                a.kind, a.complexity, a.risk
+            )
+        }
+        EventKind::Routed {
+            role,
+            agent,
+            model,
+            reasons,
+            ..
+        } => {
+            let model = model
+                .as_ref()
+                .map(|m| format!(" ({m})"))
+                .unwrap_or_default();
+            let why = paint(Tone::Dim, &clean(&reasons.join("; ")));
+            format!("    {role}: {}{model}  {why}", paint(Tone::Strong, agent))
+        }
+        EventKind::AgentTool { name, detail, .. } => {
+            let detail = clean(detail).replace('\n', " ");
+            paint(
+                Tone::Dim,
+                &format!(
+                    "    [{}] {}",
+                    clean(name),
+                    detail.chars().take(120).collect::<String>()
+                ),
+            )
+        }
+        EventKind::Permission {
+            action,
+            allowed: false,
+            reason,
+            ..
+        } => paint(
+            Tone::Warn,
+            &format!("    denied: {} ({reason})", clean(action)),
+        ),
+        EventKind::AgentFinished {
+            agent,
+            ok,
+            duration_ms,
+            usage: u,
+            cost: c,
+            error,
+            ..
+        } => {
+            let (tone, word) = if *ok {
+                (Tone::Good, "finished")
+            } else {
+                (Tone::Bad, "failed")
+            };
+            let error = error
+                .as_ref()
+                .map(|e| format!(": {}", clean(e)))
+                .unwrap_or_default();
+            let summary = format!("    {agent} {word} in {}{error}", duration(*duration_ms));
+            format!(
+                "{} {}",
+                paint(tone, &summary),
+                paint(Tone::Dim, &format!("({}{})", cost(*c), usage(u)))
+            )
+        }
+        EventKind::TestStarted { command } => format!("    running `{}`", clean(command)),
+        EventKind::TestFinished {
+            command,
+            passed,
+            exit_code,
+            timed_out,
+            duration_ms,
+        } => {
+            let outcome = match (passed, timed_out, exit_code) {
+                (true, ..) => paint(Tone::Good, "passed"),
+                (_, true, _) => paint(Tone::Bad, "timed out"),
+                (.., Some(code)) => paint(Tone::Bad, &format!("failed with exit code {code}")),
+                _ => paint(Tone::Bad, "was killed"),
+            };
+            format!(
+                "    `{}` {outcome} in {}",
+                clean(command),
+                duration(*duration_ms)
+            )
+        }
+        EventKind::Reviewed {
+            verdict,
+            findings,
+            independent,
+        } => format!(
+            "    review: {} with {findings} finding(s){}",
+            verdict.as_str().replace('_', " "),
+            if *independent {
+                ""
+            } else {
+                " - not independent"
+            }
+        ),
+        EventKind::Decision {
+            gate,
+            approved,
+            comment,
+        } => {
+            let comment = comment
+                .as_ref()
+                .map(|c| format!(": {}", clean(c)))
+                .unwrap_or_default();
+            format!(
+                "    {gate} {}{comment}",
+                if *approved {
+                    "approved"
+                } else {
+                    "not approved"
+                }
+            )
+        }
+        EventKind::Note { message } => format!("    {}", clean(message)),
+        EventKind::Warning { message } => {
+            paint(Tone::Warn, &format!("    warning: {}", clean(message)))
+        }
+        EventKind::AgentStarted { .. }
+        | EventKind::AgentText { .. }
+        | EventKind::AgentThought { .. }
+        | EventKind::Permission { .. } => return None,
+    })
+}
+
+pub fn run_line(view: &RunView) -> String {
+    let run = &view.run;
+    let task: String = clean(run.request.task.lines().next().unwrap_or_default())
+        .chars()
+        .take(60)
+        .collect();
+    let status = if view.interrupted {
+        paint(Tone::Bad, "interrupted")
+    } else {
+        state(run.state)
+    };
+    format!(
+        "{}  {}  {status}  {task}",
+        run.short_id(),
+        run.created_at.format("%Y-%m-%d %H:%M")
+    )
+}
+
+pub fn review(review: &Review) -> String {
+    let mut out = format!(
+        "Review by {}{}: {}\n",
+        if review.reviewer.is_empty() {
+            "nobody"
+        } else {
+            &review.reviewer
+        },
+        if review.independent {
+            ""
+        } else {
+            " (not independent)"
+        },
+        review.verdict.as_str().replace('_', " ")
+    );
+    if !review.summary.trim().is_empty() {
+        out.push_str(&format!("{}\n", clean(review.summary.trim())));
+    }
+    for criterion in &review.criteria {
+        let mark = if criterion.met {
+            paint(Tone::Good, "met  ")
+        } else {
+            paint(Tone::Bad, "unmet")
+        };
+        out.push_str(&format!("  {mark} {}\n", clean(&criterion.criterion)));
+    }
+    for finding in &review.findings {
+        out.push_str(&format!("  {}\n", clean(&finding.to_string())));
+    }
+    out
+}
+
+pub fn diff(text: &str) -> String {
+    clean(text)
+        .lines()
+        .map(|line| match line.as_bytes().first() {
+            Some(b'+') => paint(Tone::Good, line),
+            Some(b'-') => paint(Tone::Bad, line),
+            Some(b'@') => paint(Tone::Strong, line),
+            _ => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn checks(checks: &[Check]) -> String {
+    let mut out = String::new();
+    let mut area = "";
+    for check in checks {
+        if check.area != area {
+            area = check.area;
+            out.push_str(&format!("{}\n", paint(Tone::Strong, area)));
+        }
+        let mark = match check.status {
+            Status::Ok => paint(Tone::Good, "ok     "),
+            Status::Warning => paint(Tone::Warn, "warning"),
+            Status::Problem => paint(Tone::Bad, "problem"),
+        };
+        out.push_str(&format!(
+            "  {mark}  {}: {}\n",
+            check.name,
+            clean(&check.detail)
+        ));
+        if let Some(fix) = &check.fix {
+            out.push_str(&format!("           -> {}\n", clean(fix)));
+        }
+    }
+    out
+}
+
+pub fn stats(stats: &Stats) -> String {
+    let percent =
+        |rate: Option<f64>| rate.map_or("no data yet".into(), |r| format!("{:.0}%", r * 100.0));
+    let mut out = format!(
+        "{} runs, {} completed\nFirst check failed: {}\nReviews requesting changes: {}\nAccepted by you: {}\n",
+        stats.runs,
+        stats.completed_runs,
+        percent(stats.first_attempt_failure_rate),
+        percent(stats.review_defect_rate),
+        percent(stats.acceptance_rate)
+    );
+    let table = |title: &str, rows: &[CostRow]| {
+        let mut out = format!(
+            "\n{}\n",
+            paint(
+                Tone::Strong,
+                &format!("{title:<16} steps   charged  estimated  unpriced")
+            )
+        );
+        for r in rows {
+            let name: String = r.name.chars().take(16).collect();
+            out.push_str(&format!(
+                "{name:<16} {:>5}  {:>8.4}   {:>8.4}  {:>8}\n",
+                r.steps, r.reported_usd, r.estimated_usd, r.unpriced_steps
+            ));
+        }
+        out
+    };
+    out.push_str(&table("By provider", &stats.by_provider));
+    out.push_str(&table("By role", &stats.by_role));
+    out.push_str(&format!(
+        "\n{}\n",
+        paint(
+            Tone::Strong,
+            "Agent            steps  success  average time"
+        )
+    ));
+    for a in &stats.agents {
+        let time = a
+            .average_duration_ms
+            .map_or("-".into(), |ms| duration(ms as u64));
+        out.push_str(&format!(
+            "{:<16} {:>5}  {:>6.0}%  {time}\n",
+            a.agent,
+            a.steps,
+            a.success_rate * 100.0
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_output_cannot_control_the_terminal() {
+        assert_eq!(
+            clean("a\x1b]0;evil\x07\x1b[2Jb\r\n\tc\u{9b}d"),
+            "a]0;evil[2Jb\n\tcd"
+        );
+    }
+
+    #[test]
+    fn costs_say_what_they_are() {
+        assert_eq!(cost(Cost::Estimated { usd: 0.5 }), "~$0.5000 (estimate)");
+        assert_eq!(cost(Cost::Subscription), "subscription");
+        assert_eq!(duration(61_500), "1m01s");
+    }
+}
