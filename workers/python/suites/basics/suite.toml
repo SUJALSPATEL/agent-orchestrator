@@ -1,0 +1,11 @@
+description = "Two small, dependency-free tasks to check a setup"
+
+[[tasks]]
+name = "off_by_one"
+prompt = "Fix pages.py: page_count returns one page too many when the number of items is an exact multiple of the page size. No items means no pages."
+check = ["{python}", "-m", "unittest", "test_grading"]
+
+[[tasks]]
+name = "parse_duration"
+prompt = "Implement parse_duration in durations.py as its docstring describes, and add unittest tests in test_durations.py."
+check = ["{python}", "-m", "unittest", "test_grading"]
