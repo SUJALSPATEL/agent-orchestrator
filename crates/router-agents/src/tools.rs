@@ -3,7 +3,7 @@
 use crate::{AgentContext, AgentEvent, AgentTask};
 use router_core::{
     handoff::{clip, clip_start},
-    permission::{Action, Decision, resolve_inside},
+    permission::{Action, Decision, PermissionPolicy, ShellMode, resolve_inside},
 };
 use router_providers::{ToolCall, ToolSpec};
 use router_workspace::ProcessSpec;
@@ -111,18 +111,32 @@ enum Tool {
     },
 }
 
-pub(crate) fn specs(may_write: bool) -> Vec<ToolSpec> {
+/// The commands are named, since each guess would cost a turn.
+fn command_description(policy: &PermissionPolicy) -> Option<String> {
+    let what = "Run a program without a shell, for example [\"cargo\", \"test\"].";
+    match policy.shell {
+        ShellMode::Deny => None,
+        ShellMode::Allow => Some(what.into()),
+        ShellMode::Allowlist if policy.allow_commands.is_empty() => None,
+        ShellMode::Allowlist => Some(format!(
+            "{what} Only these are permitted, with any further arguments: {}",
+            policy.allow_commands.join("; ")
+        )),
+    }
+}
+
+pub(crate) fn specs(may_write: bool, policy: &PermissionPolicy) -> Vec<ToolSpec> {
     let object = |properties: serde_json::Value, required: &[&str]| json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false});
     let path = json!({"type": "string", "description": "Path relative to the repository root"});
     let mut specs = vec![
         ToolSpec {
             name: "list_files",
-            description: "List repository files, optionally below a directory.",
+            description: "List repository files, optionally below a directory.".into(),
             parameters: object(json!({"path": path}), &[]),
         },
         ToolSpec {
             name: "read_file",
-            description: "Read a text file, optionally only some lines.",
+            description: "Read a text file, optionally only some lines.".into(),
             parameters: object(
                 json!({"path": path, "offset": {"type": "integer", "description": "First line, from 1"},
                        "limit": {"type": "integer", "description": "Number of lines"}}),
@@ -131,26 +145,30 @@ pub(crate) fn specs(may_write: bool) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "search",
-            description: "Search file contents with an extended regular expression. Returns path:line:text.",
+            description:
+                "Search file contents with an extended regular expression. Returns path:line:text."
+                    .into(),
             parameters: object(
                 json!({"pattern": {"type": "string"}, "path": path}),
                 &["pattern"],
             ),
         },
-        ToolSpec {
+    ];
+    if let Some(description) = command_description(policy) {
+        specs.push(ToolSpec {
             name: "run_command",
-            description: "Run an allowlisted program without a shell, for example [\"cargo\", \"test\"].",
+            description: description.into(),
             parameters: object(
                 json!({"command": {"type": "array", "items": {"type": "string"}}}),
                 &["command"],
             ),
-        },
-    ];
+        });
+    }
     if may_write {
         specs.extend([
             ToolSpec {
                 name: "edit_file",
-                description: "Replace text that occurs exactly once in a file. Prefer this for existing files.",
+                description: "Replace text that occurs exactly once in a file. Prefer this for existing files.".into(),
                 parameters: object(
                     json!({"path": path, "old_text": {"type": "string"}, "new_text": {"type": "string"}}),
                     &["path", "old_text", "new_text"],
@@ -158,12 +176,12 @@ pub(crate) fn specs(may_write: bool) -> Vec<ToolSpec> {
             },
             ToolSpec {
                 name: "write_file",
-                description: "Create a file or replace all of its contents.",
+                description: "Create a file or replace all of its contents.".into(),
                 parameters: object(json!({"path": path, "content": {"type": "string"}}), &["path", "content"]),
             },
             ToolSpec {
                 name: "delete_file",
-                description: "Delete a file.",
+                description: "Delete a file.".into(),
                 parameters: object(json!({"path": path}), &["path"]),
             },
         ]);

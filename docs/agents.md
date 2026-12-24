@@ -9,7 +9,8 @@ pass on Linux and macOS.
 | Claude | `claude-sdk` | **Verified** with the real product: implementing and reviewing (Claude Code 2.1.358) |
 | Freebuff, or any other tool or person | `manual` | **Verified** end to end: brief, resume, checks, approval |
 | `repo-map` Python worker | `worker` | **Verified** end to end |
-| OpenAI-compatible endpoints | `model` | Tested against a local mock server only; no real endpoint |
+| Local models through Ollama | `model` | **Verified** with the real product: implementing and starting a review (`qwen3.5:4b`) |
+| Other OpenAI-compatible endpoints (DeepSeek, AgentRouter and others) | `model` | Tested against a local mock server only |
 | GitHub Copilot CLI | `acp` | Protocol tested with a fake ACP agent; **not** with Copilot, which was not installed |
 | Antigravity CLI | `acp` | As Copilot: **not** tested with the real product |
 
@@ -67,6 +68,16 @@ stopped by it, so ACP agents are not offered read-only roles by default.
   contradict each other on whether a consumer subscription may be driven by another tool.
   Check the current terms before enabling it; an API key (`GEMINI_API_KEY`) is the
   alternative mentioned there.
+
+## Local models (Ollama)
+
+See [Configuration](configuration.md) for the settings. Ollama gives a model a small context by
+default, which silently cuts off the conversation: set `OLLAMA_CONTEXT_LENGTH` to 16384 or more
+and `context_tokens` in the agent's options below that.
+
+Expect little of small models. In a single pass over three small tasks, `qwen3.5:4b` on a laptop
+GPU solved one, overlooked half of the second and ran out of time on the third. That is too
+little to judge the model by, but the checks matter more the weaker the agent is.
 
 ## Manual handoff (Freebuff)
 

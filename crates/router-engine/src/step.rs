@@ -382,6 +382,8 @@ impl Driver<'_> {
             report.cost = match pricing.and_then(|p| p.estimate(&report.usage)) {
                 Some(usd) => Cost::Estimated { usd },
                 None if settings.cost_tier == CostTier::Subscription => Cost::Subscription,
+                // Not a guess: the user says that it is free.
+                None if settings.cost_tier == CostTier::Free => Cost::Estimated { usd: 0.0 },
                 None => Cost::Unknown,
             };
         }

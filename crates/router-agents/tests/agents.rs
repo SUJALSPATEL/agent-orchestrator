@@ -1,11 +1,13 @@
 use async_trait::async_trait;
 use router_agents::*;
 use router_core::{
-    Capability, Config, Cost, Role, Usage, permission::PermissionPolicy, usage::Pricing,
+    Capability, Config, Cost, Role, Usage,
+    permission::{PermissionPolicy, ShellMode},
+    usage::Pricing,
 };
 use router_providers::{
     ChatRequest, ChatResponse, Message, ModelProvider, OnText, ProviderCapabilities, ProviderError,
-    ToolCall,
+    ToolCall, ToolSpec,
 };
 use serde_json::{Value, json};
 use std::{
@@ -187,6 +189,7 @@ async fn a_missing_program_is_unavailable() {
 struct Script {
     replies: Mutex<VecDeque<ChatResponse>>,
     seen: Mutex<Vec<Message>>,
+    tools: Mutex<Vec<ToolSpec>>,
 }
 
 #[async_trait]
@@ -204,6 +207,7 @@ impl ModelProvider for Script {
         _: &CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
         *self.seen.lock().unwrap() = request.messages.to_vec();
+        *self.tools.lock().unwrap() = request.tools.to_vec();
         self.replies
             .lock()
             .unwrap()
@@ -243,6 +247,7 @@ fn model_agent(replies: Vec<ChatResponse>) -> (ModelAgent, Arc<Script>) {
     let script = Arc::new(Script {
         replies: Mutex::new(replies.into()),
         seen: Mutex::default(),
+        tools: Mutex::default(),
     });
     let pricing = Pricing {
         input_per_mtok: 1.0,
@@ -353,6 +358,36 @@ async fn model_agent_survives_interruptions_but_not_endless_ones() {
     let (agent, _script) = model_agent(vec![cut(), cut(), cut(), say("never reached")]);
     let report = agent.run(&task(dir.path(), "go", false), &context).await;
     assert!(matches!(report.result, Err(AgentError::Unavailable(_))));
+}
+
+#[tokio::test]
+async fn model_agent_knows_which_commands_it_may_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let offered = async |policy: PermissionPolicy| {
+        let (agent, script) = model_agent(vec![say("done")]);
+        let (mut context, _events) = context();
+        context.policy = Arc::new(policy);
+        let report = agent.run(&task(dir.path(), "go", false), &context).await;
+        report.result.unwrap();
+        let tools = script.tools.lock().unwrap();
+        let tool = tools.iter().find(|t| t.name == "run_command");
+        tool.map(|t| t.description.to_string())
+    };
+    let list = PermissionPolicy {
+        allow_commands: vec!["make check".into()],
+        ..Default::default()
+    };
+    assert!(
+        offered(list)
+            .await
+            .unwrap()
+            .contains("permitted, with any further arguments: make check")
+    );
+    let none = PermissionPolicy {
+        shell: ShellMode::Deny,
+        ..Default::default()
+    };
+    assert_eq!(offered(none).await, None);
 }
 
 #[tokio::test]

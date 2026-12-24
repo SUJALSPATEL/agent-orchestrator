@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use router_core::Usage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
@@ -45,7 +46,7 @@ pub struct ToolCall {
 #[derive(Debug, Clone)]
 pub struct ToolSpec {
     pub name: &'static str,
-    pub description: &'static str,
+    pub description: Cow<'static, str>,
     /// JSON Schema of the arguments.
     pub parameters: Value,
 }

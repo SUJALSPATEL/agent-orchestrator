@@ -90,7 +90,7 @@ fn sse(chunks: &[Value]) -> Reply {
 fn tools() -> Vec<ToolSpec> {
     vec![ToolSpec {
         name: "read",
-        description: "d",
+        description: "d".into(),
         parameters: json!({"type": "object"}),
     }]
 }

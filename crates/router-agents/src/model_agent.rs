@@ -113,7 +113,7 @@ impl ModelAgent {
         let model = task.model.as_deref().unwrap_or(&self.model);
         report.model = Some(model.to_string());
         let tools = if self.has_tools {
-            tools::specs(task.may_write)
+            tools::specs(task.may_write, &context.policy)
         } else {
             vec![]
         };
