@@ -1,5 +1,7 @@
 # agent-orchestrator
 
+[![CI](https://github.com/SUJALSPATEL/agent-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/SUJALSPATEL/agent-orchestrator/actions/workflows/ci.yml)
+
 Orchestrates between agents and assigns tasks according to effort and cost.
 
 `router` runs on your own machine. You describe a change; it chooses among the coding
