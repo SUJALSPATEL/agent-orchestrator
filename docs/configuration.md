@@ -101,5 +101,7 @@ allow_commands = ["cargo test", "npm test"]   # replaces the default list
 deny_commands = ["npm run deploy"]            # added to the built-in denials
 ```
 
+The commands of `[verify]` are allowed as well, unless they are a single word.
+
 A cost limit can only count costs that are known. Subscription use and unpriced models do
 not count towards it.

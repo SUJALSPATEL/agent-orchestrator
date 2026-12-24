@@ -198,12 +198,18 @@ impl PermissionPolicy {
         }
     }
 
+    /// Lets agents run the project's own checks. A bare program name is left
+    /// out, because allowing `make` would also allow `make deploy`.
+    pub fn allow_checks(&mut self, checks: &[Vec<String>]) {
+        let specific = checks.iter().filter(|command| command.len() > 1);
+        self.allow_commands.extend(specific.map(|c| c.join(" ")));
+    }
+
     fn decide_shell(&self, command: &str, workspace: &Path, may_write: bool) -> Decision {
         if self.shell == ShellMode::Deny {
             return Decision::Deny("shell access is disabled (permissions.shell)".into());
         }
-        // Merging stderr into stdout is harmless and very common.
-        let command = &command.replace("2>&1", " ");
+        let command = &without_harmless_redirections(command);
         // Substitution hides the real command from the checks below. Ignoring
         // quoting only ever makes this stricter.
         if ["$(", "`", "<(", ">("].iter().any(|s| command.contains(s)) {
@@ -252,6 +258,42 @@ impl PermissionPolicy {
         }
         Decision::Allow("on the command allowlist".into())
     }
+}
+
+/// Removes merging stderr into stdout and discarding output, which are common
+/// and write no files.
+fn without_harmless_redirections(command: &str) -> String {
+    let mut out = String::new();
+    let mut rest = command;
+    while let Some(at) = rest.find('>') {
+        let (before, after) = rest.split_at(at);
+        let target = after[1..].trim_start_matches(' ');
+        let harmless = ["&1", "/dev/null"].iter().find_map(|name| {
+            let left = target.strip_prefix(name)?;
+            let ends = |c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | ')');
+            left.chars().next().is_none_or(ends).then_some(left)
+        });
+        match harmless {
+            Some(left) => {
+                // The stream's number belongs to the redirection.
+                let number = before.ends_with([' ', '1', '2'])
+                    && before.trim_end_matches(['1', '2']).ends_with(' ');
+                out.push_str(if number {
+                    before.trim_end_matches(['1', '2'])
+                } else {
+                    before
+                });
+                out.push(' ');
+                rest = left;
+            }
+            None => {
+                out.push_str(before);
+                out.push('>');
+                rest = &after[1..];
+            }
+        }
+    }
+    out + rest
 }
 
 /// Options that make otherwise harmless programs run others or write files.
@@ -446,6 +488,21 @@ mod tests {
     }
 
     #[test]
+    fn the_projects_checks_may_be_run() {
+        let mut policy = crate::Config::load(&[]).unwrap().permissions;
+        let command = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        policy.allow_checks(&[command(&["make"]), command(&["python", "-m", "unittest"])]);
+        let run = |command: &str| {
+            let action = Action::Shell {
+                command: command.into(),
+            };
+            policy.decide(&action, Path::new("."), false).allowed()
+        };
+        assert!(run("python -m unittest test_a 2>&1"));
+        assert!(!run("make deploy") && !run("python -c x"));
+    }
+
+    #[test]
     fn secret_files_are_refused_by_name() {
         for name in [".env", "a/.ENV.production", "server.pem", "keys/id_rsa"] {
             assert!(is_secret_file(Path::new(name)), "{name}");
@@ -483,6 +540,7 @@ mod tests {
             "rg -n 'end$' src",
             "git ls-files --exclude-standard",
             "npm test 2>&1 | tail -20",
+            "cat a b 2>/dev/null; git status 2> /dev/null",
         ] {
             assert!(run(command), "{command}");
         }
@@ -500,6 +558,10 @@ mod tests {
             "git grep -Osh x",
             "git grep '--open-files-in-pager=sh' x",
             "git diff --output=x",
+            "cat a >/dev/nullx",
+            "cat a >/dev/null/../x",
+            "cat a >>b",
+            "cat a >&b",
             "git log --ext-diff",
             "cat .env",
             "cat config/.env.local",

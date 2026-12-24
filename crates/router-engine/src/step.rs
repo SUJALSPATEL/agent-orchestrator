@@ -12,6 +12,7 @@ use router_core::{
     routing::{self, Candidate, Query, RoutingError},
 };
 use router_store::{StepRecord, StepStatus};
+use router_workspace::verify;
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -240,10 +241,12 @@ impl Driver<'_> {
         };
         let (sender, mut events) = unbounded_channel();
         let cancel = self.cancel.child_token();
+        let mut policy = engine.config.permissions.clone();
+        policy.allow_checks(&verify::checks(tree.root(), &engine.config.verify).commands);
         let context = AgentContext {
             events: sender,
             cancel: cancel.clone(),
-            policy: Arc::new(engine.config.permissions.clone()),
+            policy: Arc::new(policy),
         };
         let started = Instant::now();
         let limit = Duration::from_secs(engine.config.limits.agent_timeout_secs);
