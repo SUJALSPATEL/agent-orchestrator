@@ -130,7 +130,7 @@ pub enum AgentError {
     Auth(String),
     #[error("{0}")]
     Failed(String),
-    #[error("the agent did not follow its protocol: {0}")]
+    #[error("communication with the agent failed: {0}")]
     Protocol(String),
     #[error("the cost limit was reached")]
     Budget,

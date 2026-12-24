@@ -73,7 +73,7 @@ fn build(id: &str, agent: &AgentConfig, config: &Config, setup: &Setup) -> Arc<d
                 pass_env: agent.pass_env.clone(),
             }),
             None => Err(
-                "the Node worker is not built; run `npm ci && npm run build` in workers/node"
+                "the Node worker was not found; set runtime.node_worker to workers/node/src/main.ts"
                     .into(),
             ),
         };
@@ -140,7 +140,7 @@ fn declared_capabilities(agent: &AgentConfig) -> Capabilities {
     capabilities
 }
 
-/// Finds the built Node worker: as configured, or in the `workers` directory of
+/// Finds the Node worker: as configured, or in the `workers` directory of
 /// the installation this program runs from.
 pub fn find_node_worker(config: &Config) -> Option<PathBuf> {
     if let Some(path) = &config.runtime.node_worker {
@@ -148,8 +148,8 @@ pub fn find_node_worker(config: &Config) -> Option<PathBuf> {
     }
     let relative = Path::new("workers")
         .join("node")
-        .join("dist")
-        .join("main.js");
+        .join("src")
+        .join("main.ts");
     let program = std::env::current_exe().ok()?;
     program
         .ancestors()

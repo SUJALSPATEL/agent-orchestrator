@@ -48,12 +48,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
-# Dependencies are not debugged here; dropping their debug info keeps the
-# target directory several times smaller.
+# Debug information makes the target directory several times larger. Set
+# CARGO_PROFILE_DEV_DEBUG=true when you need a debugger.
 [profile.dev]
-debug = "line-tables-only"
-
-[profile.dev.package."*"]
 debug = false
 
 [profile.release]
