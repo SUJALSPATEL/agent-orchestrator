@@ -1,0 +1,31 @@
+[package]
+name = "router-agents"
+description = "Coding agent adapters behind one lifecycle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+futures-util.workspace = true
+process-wrap.workspace = true
+router-core.workspace = true
+router-providers.workspace = true
+router-workspace.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# A scripted ACP agent, started as a real child process by the tests.
+[[example]]
+name = "fake-acp-agent"
+
+[lints]
+workspace = true
