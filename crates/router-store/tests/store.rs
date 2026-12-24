@@ -77,6 +77,7 @@ fn step(run_id: Uuid, status: StepStatus, cost: Cost) -> StepRecord {
         kind: None,
         good: None,
         good_reason: None,
+        prompt_bytes: Some(400),
     }
 }
 

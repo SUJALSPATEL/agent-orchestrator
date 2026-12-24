@@ -185,11 +185,70 @@ pub fn clip_start(text: &str, max: usize) -> String {
     format!("[... {start} bytes omitted ...]\n{}", &text[start..])
 }
 
+/// Files that tools write and nobody reads.
+fn is_generated(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let lock = name.ends_with(".lock") || name.contains("-lock.") || name == "go.sum";
+    lock || name.ends_with(".min.js") || name.ends_with(".min.css") || name.ends_with(".map")
+}
+
+/// Shortens a diff to about `max` bytes without hiding whole files: generated
+/// ones are only mentioned, and then the largest give way first.
+pub fn condense_diff(diff: &str, max: usize) -> String {
+    let mut starts: Vec<usize> = diff
+        .match_indices("\ndiff --git ")
+        .map(|(i, _)| i + 1)
+        .collect();
+    if diff.starts_with("diff --git ") {
+        starts.insert(0, 0);
+    }
+    if starts.is_empty() {
+        return clip(diff, max);
+    }
+    let ends = starts.iter().skip(1).copied().chain([diff.len()]);
+    let files: Vec<String> = starts
+        .iter()
+        .zip(ends)
+        .map(|(start, end)| {
+            let file = &diff[*start..end];
+            let header = file.lines().next().unwrap_or_default();
+            let path = header.rsplit(" b/").next().unwrap_or_default();
+            if is_generated(path.trim_end_matches('"')) && file.lines().count() > 20 {
+                let lines = file.lines().count();
+                format!("{header}\n[{lines} lines of a generated file omitted]\n")
+            } else {
+                file.to_string()
+            }
+        })
+        .collect();
+    // The largest share at which everything fits.
+    let mut sizes: Vec<usize> = files.iter().map(String::len).collect();
+    sizes.sort_unstable();
+    let (mut left, mut share) = (max, usize::MAX);
+    for (i, size) in sizes.iter().enumerate() {
+        let fair = left / (sizes.len() - i);
+        if *size > fair {
+            share = fair;
+            break;
+        }
+        left -= size;
+    }
+    files
+        .iter()
+        .map(|file| match file.len() > share {
+            true => clip(file, share) + "\n",
+            false => file.clone(),
+        })
+        .collect()
+}
+
 /// Everything the workflow knows that may be relevant to the next agent.
 #[derive(Debug, Clone, Default)]
 pub struct Brief<'a> {
     pub task: &'a str,
     pub repository: &'a str,
+    /// Files whose names the task mentions.
+    pub files: &'a [String],
     pub exploration: Option<&'a str>,
     pub plan: Option<&'a Plan>,
     pub plan_feedback: Option<&'a str>,
@@ -234,6 +293,20 @@ impl Brief<'_> {
              against your change as well: if the task requires removing or loosening an existing test, say \
              which and why. End with a short summary of what you changed.",
         )
+    }
+
+    /// For an agent that made the change itself and still has the
+    /// conversation: only what it cannot know yet.
+    pub fn continued(&self) -> String {
+        Brief {
+            exploration: None,
+            plan: None,
+            diff: None,
+            files: &[],
+            ..self.clone()
+        }
+        .debugger()
+            + "\nYou made these changes earlier in this conversation. They are still in the directory.\n"
     }
 
     pub fn debugger(&self) -> String {
@@ -290,6 +363,11 @@ impl Brief<'_> {
         };
         section("Repository", self.repository, MAX_CONTEXT);
         section(
+            "Files that may be concerned, found by their names",
+            &self.files.join("\n"),
+            MAX_CONTEXT,
+        );
+        section(
             "Exploration notes",
             self.exploration.unwrap_or_default(),
             MAX_CONTEXT,
@@ -324,7 +402,8 @@ impl Brief<'_> {
                 .join("\n");
             section("Review", &body, MAX_CONTEXT);
         }
-        section("Diff", self.diff.unwrap_or_default(), MAX_DIFF);
+        let diff = condense_diff(self.diff.unwrap_or_default(), MAX_DIFF);
+        section("Diff", &diff, usize::MAX);
         if !output.is_empty() {
             out.push_str(&format!("\n# What to return\n{output}\n"));
         }
@@ -387,6 +466,45 @@ mod tests {
         assert!(clip("ééé", 3).starts_with("é\n["));
         assert!(clip_start("ééé", 3).ends_with("\né"));
         assert_eq!(clip("abc", 3), "abc");
+    }
+
+    #[test]
+    fn a_large_diff_keeps_something_of_every_file() {
+        let file = |name: &str, lines: usize| {
+            format!("diff --git a/{name} b/{name}\n{}", "+line\n".repeat(lines))
+        };
+        let small = file("src/z.rs", 3);
+        let all = [
+            file("Cargo.lock", 9000),
+            file("src/a.rs", 5000),
+            small.clone(),
+        ]
+        .concat();
+        let short = condense_diff(&all, 10_000);
+        assert!(short.len() < 10_200, "{}", short.len());
+        assert!(short.contains("b/Cargo.lock\n[9001 lines of a generated"));
+        assert!(short.contains("b/src/a.rs") && short.contains("bytes omitted"));
+        assert!(short.ends_with(&small), "small files are complete");
+        let both = [file("src/a.rs", 5), small].concat();
+        assert_eq!(condense_diff(&both, 10_000), both);
+        assert_eq!(condense_diff("", 5), "");
+    }
+
+    #[test]
+    fn a_continued_conversation_is_not_told_everything_again() {
+        let files = ["src/a.rs".to_string()];
+        let brief = Brief {
+            task: "TASK",
+            exploration: Some("NOTES"),
+            changed_files: &files,
+            diff: Some("DIFF"),
+            test_report: Some("TESTS"),
+            ..Default::default()
+        };
+        let prompt = brief.continued();
+        assert!(prompt.contains("TASK") && prompt.contains("TESTS"));
+        assert!(!prompt.contains("DIFF") && !prompt.contains("NOTES"));
+        assert!(brief.debugger().contains("DIFF"));
     }
 
     #[test]

@@ -34,6 +34,7 @@ fn task(cwd: &Path, prompt: &str, may_write: bool) -> AgentTask {
     AgentTask {
         role: Role::Implementer,
         prompt: prompt.into(),
+        continued_prompt: None,
         cwd: cwd.into(),
         may_write,
         model: None,
@@ -165,7 +166,8 @@ async fn a_continued_acp_session_is_not_charged_twice() {
     for (session, cost) in [("s1", Cost::Estimated { usd: 0.5 }), ("s2", Cost::Unknown)] {
         let task = AgentTask {
             resume_session: Some(session.into()),
-            ..task(dir.path(), "WRITE a.txt", true)
+            continued_prompt: Some("WRITE a.txt".into()),
+            ..task(dir.path(), "not used", true)
         };
         let report = fake_acp().run(&task, &ctx).await;
         assert_eq!(report.result.unwrap(), "yes written");

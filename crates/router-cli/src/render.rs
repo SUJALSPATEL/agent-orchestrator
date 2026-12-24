@@ -430,6 +430,23 @@ pub fn stats(stats: &Stats) -> String {
             "Work that held up  role          task          held up"
         )
     ));
+    let outcomes = std::mem::take(&mut out);
+    if !stats.context.is_empty() {
+        out.push_str(&format!(
+            "\n{}\n",
+            paint(
+                Tone::Strong,
+                "Input tokens per step   ours (estimated)     in total       cached"
+            )
+        ));
+    }
+    for c in &stats.context {
+        out.push_str(&format!(
+            "{:<23} {:>16.0} {:>12.0} {:>12.0}\n",
+            c.role, c.prompt_tokens, c.input_tokens, c.cached_tokens
+        ));
+    }
+    out.push_str(&outcomes);
     for o in stats.outcomes.iter().filter(|o| o.judged > 0) {
         out.push_str(&format!(
             "{:<18} {:<13} {:<13} {} of {}\n",

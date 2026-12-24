@@ -4,6 +4,7 @@
 //! same write, so that after a crash the interrupted phase simply runs again.
 
 use crate::engine::{Engine, EngineError, Execution, answer_role, remove_check_worktree, worktree};
+use crate::step::Prompt;
 use router_agents::Probe;
 use router_core::{
     Assessment, EventKind, Role, RunRecord, RunState, TaskKind,
@@ -248,6 +249,11 @@ impl<'a> Driver<'a> {
             task: &self.run.request.task,
             exploration: self.run.exploration.as_deref(),
             plan: self.run.plan.as_ref(),
+            files: self
+                .run
+                .assessment
+                .as_ref()
+                .map_or(&[][..], |a| a.files.as_slice()),
             ..Default::default()
         }
     }
@@ -462,18 +468,22 @@ impl<'a> Driver<'a> {
             .review
             .clone()
             .filter(|_| cause != RepairCause::Tests);
-        let mut prompt = Brief {
+        let brief = Brief {
+            // Was for finding the place, which the diff now shows.
+            exploration: None,
+            files: &[],
             changed_files: &files,
             diff: Some(&diff),
             test_report: Some(&report),
             review: review.as_ref(),
             repair: Some(&cause),
             ..self.brief()
-        }
-        .debugger();
-        if let Some(news) = news {
-            prompt.push_str(&format!("\n{news}\n"));
-        }
+        };
+        let news = news.map_or(String::new(), |news| format!("\n{news}\n"));
+        let prompt = Prompt {
+            full: brief.debugger() + &news,
+            continued: Some(brief.continued() + &news),
+        };
         let escalating = self.run.escalated && cause == RepairCause::Tests;
         let done = self.agent(Role::Debugger, prompt, escalating).await?;
         self.after_writing(done.handoff).await
@@ -595,6 +605,9 @@ impl<'a> Driver<'a> {
         let diff = tree.diff(&self.base()).await?;
         let report = self.test_report().await?;
         let prompt = Brief {
+            // The notes would lead the reviewer to the author's assumptions.
+            exploration: None,
+            files: &[],
             changed_files: &files,
             diff: Some(&diff),
             test_report: Some(&report),

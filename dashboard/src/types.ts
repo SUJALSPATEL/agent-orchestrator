@@ -109,6 +109,7 @@ export interface Stats {
   by_agent: CostRow[]; by_provider: CostRow[]; by_role: CostRow[]; by_run: CostRow[];
   agents: { agent: string; steps: number; success_rate: number; average_duration_ms: number | null }[];
   outcomes: { agent: string; role: string; kind: string; steps: number; judged: number; good: number }[];
+  context: { role: string; steps: number; prompt_tokens: number; input_tokens: number; cached_tokens: number }[];
   usd_per_completed_run: number | null; sessions_per_completed_run: number | null;
   first_attempt_failure_rate: number | null; review_defect_rate: number | null; acceptance_rate: number | null;
 }

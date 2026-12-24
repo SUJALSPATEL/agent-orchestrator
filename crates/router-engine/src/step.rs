@@ -34,8 +34,29 @@ pub(crate) struct Done {
     pub handoff: Option<PathBuf>,
 }
 
+pub(crate) struct Prompt {
+    pub full: String,
+    /// For the author of the latest change, if its session can be continued.
+    pub continued: Option<String>,
+}
+
+impl From<String> for Prompt {
+    fn from(full: String) -> Self {
+        Self {
+            full,
+            continued: None,
+        }
+    }
+}
+
 impl Driver<'_> {
-    pub async fn agent(&mut self, role: Role, prompt: String, escalating: bool) -> Phase<Done> {
+    pub async fn agent(
+        &mut self,
+        role: Role,
+        prompt: impl Into<Prompt>,
+        escalating: bool,
+    ) -> Phase<Done> {
+        let prompt = prompt.into();
         let profile = self.profile()?;
         let mut failed: Vec<String> = Vec::new();
         let mut last_error = String::new();
@@ -220,7 +241,7 @@ impl Driver<'_> {
         role: Role,
         id: &str,
         model: Option<String>,
-        prompt: &str,
+        prompt: &Prompt,
         (usd_left, seconds_left): (Option<f64>, Option<u64>),
     ) -> Phase<(Uuid, AgentReport)> {
         let engine = self.engine;
@@ -248,6 +269,7 @@ impl Driver<'_> {
             kind: Some(self.assessment().kind),
             good: None,
             good_reason: None,
+            prompt_bytes: None,
         };
         engine.store.save_step(&step).await?;
         self.event(EventKind::AgentStarted {
@@ -264,20 +286,31 @@ impl Driver<'_> {
             Some(tree.fingerprint().await?)
         };
         // An agent that already worked on this code can continue its session.
-        let resume_session =
+        let (resume_session, latest_author) =
             if role.writes() && agent.capabilities().contains(&Capability::SessionResume) {
                 let steps = engine.store.steps(self.run.id).await?;
-                steps
+                let mut wrote = steps
                     .into_iter()
                     .rev()
-                    .find(|s| s.agent == id && s.role.writes())
-                    .and_then(|s| s.session_id)
+                    .filter(|s| s.role.writes() && s.id != step.id)
+                    .peekable();
+                let latest = wrote.peek().is_some_and(|s| s.agent == id);
+                let own = wrote.find(|s| s.agent == id);
+                (own.and_then(|s| s.session_id), latest)
             } else {
-                None
+                (None, false)
             };
+        // Whoever has not seen the latest changes needs to be told all.
+        let continued_prompt = prompt
+            .continued
+            .clone()
+            .filter(|_| latest_author && resume_session.is_some());
+        let sent = continued_prompt.as_ref().unwrap_or(&prompt.full);
+        step.prompt_bytes = u32::try_from(sent.len()).ok();
         let task = AgentTask {
             role,
-            prompt: prompt.into(),
+            prompt: prompt.full.clone(),
+            continued_prompt,
             cwd: tree.root().to_path_buf(),
             may_write: role.writes(),
             model,

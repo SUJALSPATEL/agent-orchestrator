@@ -81,6 +81,8 @@ impl Probe {
 pub struct AgentTask {
     pub role: Role,
     pub prompt: String,
+    /// Shorter prompt for when `resume_session` really is continued.
+    pub continued_prompt: Option<String>,
     pub cwd: PathBuf,
     /// Whether the agent may modify files.
     pub may_write: bool,
@@ -88,6 +90,15 @@ pub struct AgentTask {
     /// Session to continue, for agents that support it.
     pub resume_session: Option<String>,
     pub max_cost_usd: Option<f64>,
+}
+
+impl AgentTask {
+    pub(crate) fn prompt(&self, continued: bool) -> &str {
+        match &self.continued_prompt {
+            Some(short) if continued => short,
+            _ => &self.prompt,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

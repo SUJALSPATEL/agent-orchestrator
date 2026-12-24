@@ -43,6 +43,19 @@ pub struct OutcomeRow {
     pub good: u32,
 }
 
+/// Average input per step of a role, where both numbers are known.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ContextRow {
+    pub role: String,
+    pub steps: u32,
+    /// Estimated at four bytes per token.
+    pub prompt_tokens: f64,
+    /// As reported by the agents: the prompt, sent again on every turn, their
+    /// own instructions, and what they read.
+    pub input_tokens: f64,
+    pub cached_tokens: f64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Stats {
     pub runs: u32,
@@ -53,6 +66,7 @@ pub struct Stats {
     pub by_run: Vec<CostRow>,
     pub agents: Vec<AgentStats>,
     pub outcomes: Vec<OutcomeRow>,
+    pub context: Vec<ContextRow>,
     /// Known cost of all runs, failed ones included, per completed run.
     pub usd_per_completed_run: Option<f64>,
     /// Agent sessions of all runs per completed run.
@@ -99,6 +113,7 @@ impl Store {
             by_run: self.costs("run_id").await?,
             agents,
             outcomes: self.outcomes().await?,
+            context: self.context().await?,
             usd_per_completed_run: self
                 .rate("SELECT sum(cost_usd) / (SELECT nullif(count(*), 0) FROM runs WHERE state = 'completed') FROM steps")
                 .await?,
@@ -245,6 +260,28 @@ impl Store {
             agent_minutes: row.try_get::<f64, _>("ms")? / 60_000.0,
             usd: row.try_get("usd")?,
         }))
+    }
+
+    async fn context(&self) -> Result<Vec<ContextRow>> {
+        sqlx::query(
+            "SELECT role, count(*) AS steps, avg(prompt_bytes) / 4 AS prompt,
+                avg(input_tokens) AS input, avg(coalesce(cached_tokens, 0)) AS cached
+             FROM steps WHERE prompt_bytes IS NOT NULL AND input_tokens IS NOT NULL
+             GROUP BY role ORDER BY role",
+        )
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(ContextRow {
+                role: row.try_get("role")?,
+                steps: row.try_get("steps")?,
+                prompt_tokens: row.try_get("prompt")?,
+                input_tokens: row.try_get("input")?,
+                cached_tokens: row.try_get("cached")?,
+            })
+        })
+        .collect()
     }
 
     async fn outcomes(&self) -> Result<Vec<OutcomeRow>> {

@@ -129,7 +129,7 @@ impl WorkerAgent {
     ) -> Result<String, AgentError> {
         let params = json!({
             "agent": self.agent,
-            "prompt": task.prompt,
+            "prompt": task.prompt(task.resume_session.is_some()),
             "cwd": plain_path(&task.cwd),
             "access": if task.may_write { "write" } else { "read_only" },
             "model": task.model,

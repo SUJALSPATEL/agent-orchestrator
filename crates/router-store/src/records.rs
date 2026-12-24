@@ -70,6 +70,8 @@ pub struct StepRecord {
     /// Whether the work held up when checked, reviewed or decided on.
     pub good: Option<bool>,
     pub good_reason: Option<String>,
+    /// Size of the prompt. What the agent reads by itself comes on top.
+    pub prompt_bytes: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,8 +137,9 @@ impl Store {
         sqlx::query(
             "INSERT OR REPLACE INTO steps (id, run_id, role, agent, provider, model, status, started_at,
                 duration_ms, input_tokens, output_tokens, cached_tokens, cost_kind, cost_usd, tool_calls,
-                session_id, output, error, kind, outcome, outcome_reason)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                session_id, output, error, kind, outcome, outcome_reason,
+                prompt_bytes)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(step.id.to_string())
         .bind(step.run_id.to_string())
@@ -159,6 +162,7 @@ impl Store {
         .bind(step.kind.map(TaskKind::as_str))
         .bind(step.good.map(outcome))
         .bind(redact(&step.good_reason))
+        .bind(step.prompt_bytes)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -356,5 +360,6 @@ fn read_step(row: &SqliteRow) -> Result<StepRecord> {
             .try_get::<Option<String>, _>("outcome")?
             .map(|o| o == "good"),
         good_reason: row.try_get("outcome_reason")?,
+        prompt_bytes: row.try_get("prompt_bytes")?,
     })
 }

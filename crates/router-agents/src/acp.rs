@@ -100,6 +100,7 @@ impl AcpAgent {
                 settings = reply["configOptions"].take();
             }
         }
+        let continued = session.is_some();
         let session = match session {
             Some(session) => session,
             None => {
@@ -122,8 +123,7 @@ impl AcpAgent {
             tools: HashMap::new(),
             cost: None,
         };
-        let params =
-            json!({"sessionId": session, "prompt": [{"type": "text", "text": task.prompt}]});
+        let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": task.prompt(continued)}]});
         let on_cancel = Some(("session/cancel", json!({"sessionId": session})));
         let reply = peer
             .call(

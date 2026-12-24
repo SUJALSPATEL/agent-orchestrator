@@ -52,6 +52,7 @@ impl CodingAgent for Scripted {
         let _ = context.events.send(AgentEvent::Text("working".into()));
         let mut report = AgentReport::new((self.act)(task, call));
         report.cost = self.cost;
+        report.session_id = Some("session".into());
         report
     }
 }

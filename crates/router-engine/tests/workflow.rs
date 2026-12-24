@@ -8,7 +8,7 @@ use router_agents::*;
 use router_core::{Cost, EventKind, Role, RunState, handoff::Verdict, run::RunRequest};
 use router_engine::{Choice, EngineError};
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
@@ -520,4 +520,35 @@ async fn the_users_judgement_and_the_repository_decide_the_workflow() {
     assert_eq!(found.files, ["value.txt"]);
     assert_eq!(run.state, RunState::AwaitingFinalApproval);
     assert!(run.plan.is_none(), "an easy task needs no plan");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_author_of_the_latest_change_gets_the_short_prompt() {
+    let world = World::new().await;
+    type Seen = Vec<(bool, Option<String>)>;
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let log = seen.clone();
+    let agent = Arc::new(scripted(move |task, call| {
+        let resumed = task.resume_session.is_some();
+        log.lock()
+            .unwrap()
+            .push((resumed, task.continued_prompt.clone()));
+        write(task, if call == 0 { "bad\n" } else { "good\n" });
+        Ok("done".into())
+    }));
+    let engine = world.engine(
+        vec![agent.clone()],
+        "[profiles.test]\nplan = \"never\"\nreview = \"never\"\n",
+    );
+    let run = world.run(&engine, world.request("Add pagination")).await;
+    assert_eq!(run.state, RunState::AwaitingFinalApproval);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen[0], (false, None));
+    let (resumed, short) = seen[1].clone();
+    let short = short.unwrap();
+    assert!(resumed && !short.contains("+bad"), "{short}");
+    let full = agent.prompts.lock().unwrap()[1].1.clone();
+    assert!(full.contains("+bad"), "in case the session is gone");
+    let steps = world.store.steps(run.id).await.unwrap();
+    assert_eq!(steps[1].prompt_bytes, Some(short.len() as u32));
 }
