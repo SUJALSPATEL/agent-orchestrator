@@ -43,7 +43,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --workspace --locked --no-fail-fast 2>&1 |
-            tee test.txt || { grep -E 'panicked at|FAILED|^error' -A2 test.txt | head -27 | paste -sd'~' | sed 's/~/%0A/g; s/^/::error::/'; exit 1; }
+            tee test.txt || { grep -E 'panicked at|FAILED|^error' -A2 test.txt | head -27 | paste -sd'~' - | sed 's/~/%0A/g; s/^/::error::/'; exit 1; }
 
   node:
     strategy:

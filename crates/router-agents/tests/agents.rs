@@ -42,17 +42,16 @@ fn task(cwd: &Path, prompt: &str, may_write: bool) -> AgentTask {
     }
 }
 
-/// `cargo test` builds examples next to the test binaries.
+/// `cargo test` puts examples in `target/debug/examples`. How deep below that
+/// directory the test itself lies depends on the version of Cargo.
 fn fake_acp() -> AcpAgent {
-    let deps = std::env::current_exe().unwrap();
     let name = format!("fake-acp-agent{}", std::env::consts::EXE_SUFFIX);
-    let program: PathBuf = deps
-        .parent()
+    let program: PathBuf = std::env::current_exe()
         .unwrap()
-        .parent()
-        .unwrap()
-        .join("examples")
-        .join(name);
+        .ancestors()
+        .map(|dir| dir.join("examples").join(&name))
+        .find(|path| path.is_file())
+        .expect("the example is built together with the tests");
     let toml = format!(
         "[agents.fake]\nadapter = \"acp\"\ncommand = '{}'",
         program.display()
