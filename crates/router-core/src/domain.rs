@@ -128,8 +128,35 @@ pub struct Assessment {
     pub kind: TaskKind,
     pub complexity: Level,
     pub risk: Level,
+    /// How much the conclusions are based on.
+    #[serde(default = "medium")]
+    pub confidence: Level,
+    /// What the work calls for beyond what a role requires anyway.
+    #[serde(default)]
+    pub capabilities: Capabilities,
+    /// Files of the repository that the task is about.
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub estimate: Option<Estimate>,
     pub reasons: Vec<String>,
 }
+
+fn medium() -> Level {
+    Level::Medium
+}
+
+/// What similar completed runs needed on average.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Estimate {
+    pub runs: u32,
+    pub sessions: f64,
+    pub agent_minutes: f64,
+    /// Absent if none of them had a known price.
+    pub usd: Option<f64>,
+}
+
+impl Eq for Estimate {}
 
 #[cfg(test)]
 mod tests {

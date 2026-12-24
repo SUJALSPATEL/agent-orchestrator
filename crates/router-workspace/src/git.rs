@@ -529,6 +529,13 @@ impl Repo {
             .collect())
     }
 
+    /// How many commits of the last 90 days touched these files.
+    pub async fn recent_commits(&self, commit: &str, paths: &[String]) -> Result<u32> {
+        let mut args = vec!["rev-list", "--count", "--since=90.days", commit, "--"];
+        args.extend(paths.iter().map(String::as_str));
+        Ok(self.line(&args).await?.parse().unwrap_or(0))
+    }
+
     /// Files in which a change left conflict markers behind.
     pub async fn conflict_markers(&self, from: &str, to: &str) -> Result<Vec<String>> {
         // Exits with an error code when it finds something. The staged content

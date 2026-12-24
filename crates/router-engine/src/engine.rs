@@ -257,6 +257,16 @@ impl Engine {
             accepted: run.open_concerns().filter(|_| covers),
         };
         self.store.save_decision(run.id, &decision).await?;
+        if gate == "final"
+            && let Some(step) = self.store.last_writing_step(run.id).await?
+        {
+            let (good, reason) = match next {
+                Integrating => (true, "accepted by a person"),
+                Rejected => (false, "rejected by a person"),
+                _ => (false, "a person asked for changes"),
+            };
+            self.store.grade_step(step.id, good, reason).await?;
+        }
         let event = EventKind::Decision {
             gate: gate.into(),
             approved,

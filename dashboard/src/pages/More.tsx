@@ -37,6 +37,7 @@ export function Agents() {
         {!agents.data && <Empty>Checking agents...</Empty>}
         <ul className="agents">{Object.entries(agents.data ?? {}).map(([id, agent]) => {
           const measured = stats.data?.agents.find((a) => a.agent === id);
+          const judged = (stats.data?.outcomes ?? []).filter((o) => o.agent === id && o.judged > 0);
           const usable = agent.probe?.available ?? false;
           return (
             <li key={id}>
@@ -44,7 +45,8 @@ export function Agents() {
                 <Badge tone={!agent.enabled ? "quiet" : usable ? "good" : "bad"}>{!agent.enabled ? "Disabled" : usable ? "Ready" : "Unavailable"}</Badge></p>
               <p>{agent.probe?.detail}</p>
               <p className="meta">{agent.adapter}, {agent.cost_tier} cost, strength {agent.strength} of 5
-                {measured && `, ${Math.round(measured.success_rate * 100)}% of ${measured.steps} steps succeeded, ${duration(measured.average_duration_ms)} on average`}</p>
+                {measured && `, ${Math.round(measured.success_rate * 100)}% of ${measured.steps} steps finished, ${duration(measured.average_duration_ms)} on average`}</p>
+              {judged.length > 0 && <p className="meta">Held up when checked: {judged.map((o) => `${o.good} of ${o.judged} (${o.role}, ${o.kind})`).join("; ")}</p>}
               <p className="capabilities">{agent.capabilities.map((c) => <span key={c}>{c.replaceAll("_", " ")}</span>)}</p>
             </li>
           );

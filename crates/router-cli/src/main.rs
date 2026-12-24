@@ -9,7 +9,7 @@ mod render;
 mod setup;
 
 use clap::{Args, Parser, Subcommand};
-use router_core::Role;
+use router_core::{Level, Role};
 use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
@@ -132,6 +132,11 @@ struct RunArgs {
     /// Stop starting agents once known costs reach this many US dollars
     #[arg(long, value_name = "USD")]
     max_cost: Option<f64>,
+    /// Your own judgement of the task: low, medium or high
+    #[arg(long, value_name = "LEVEL")]
+    complexity: Option<Level>,
+    #[arg(long, value_name = "LEVEL")]
+    risk: Option<Level>,
     /// Do not ask for approvals; leave the run waiting instead
     #[arg(long)]
     no_input: bool,

@@ -1,7 +1,7 @@
 //! The persisted description of one execution.
 
 use crate::{
-    domain::{Assessment, Role},
+    domain::{Assessment, Level, Role},
     handoff::{Plan, Review},
     state::RunState,
     verification::{TestPlan, Verification},
@@ -29,6 +29,11 @@ pub struct RunRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub max_cost_usd: Option<f64>,
+    /// The user's own judgement, which replaces the assessment's.
+    #[serde(default)]
+    pub complexity: Option<Level>,
+    #[serde(default)]
+    pub risk: Option<Level>,
 }
 
 impl RunRequest {

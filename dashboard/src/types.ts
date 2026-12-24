@@ -28,13 +28,19 @@ export interface Verification {
 }
 export type Stage = "baseline" | "change" | "rerun" | "original" | "combined" | "target";
 
+export interface Assessment {
+  kind: string; complexity: string; risk: string; reasons: string[];
+  confidence?: string;
+  estimate?: { runs: number; sessions: number; agent_minutes: number; usd: number | null } | null;
+}
+
 export interface Run {
   id: string;
   request: { task: string; repo: string; profile: string; role: Role | null };
   state: RunState;
   created_at: string;
   updated_at: string;
-  assessment: { kind: string; complexity: string; risk: string; reasons: string[] } | null;
+  assessment: Assessment | null;
   workspace: { worktree: string; branch: string; target_branch: string | null } | null;
   plan: Plan | null;
   /** Stages that should have taken place but could not, by role. */
@@ -62,6 +68,8 @@ export interface Step {
   id: string; role: Role; agent: string; model: string | null;
   status: "running" | "succeeded" | "failed" | "cancelled" | "handed_off";
   duration_ms: number | null; usage: Usage; cost: Cost; tool_calls: number; error: string | null;
+  /** Whether the work held up when checked, reviewed or decided on. */
+  good: boolean | null; good_reason: string | null;
 }
 export interface TestResult {
   attempt: number; stage: Stage; command: string; passed: boolean; exit_code: number | null; timed_out: boolean;
@@ -75,7 +83,7 @@ export interface Diff { files: { status: string; path: string }[]; diff: string 
 
 export type RunEvent = { id: number; run_id: string; at: string } & (
   | { type: "state_changed"; from: RunState; to: RunState; reason: string | null }
-  | { type: "classified"; assessment: { kind: string; complexity: string; risk: string } }
+  | { type: "classified"; assessment: Assessment }
   | { type: "routed"; role: Role; agent: string; model: string | null; reasons: string[]; rejected: string[] }
   | { type: "agent_started"; step_id: string; role: Role; agent: string }
   | { type: "agent_text"; step_id: string; text: string }
@@ -100,6 +108,8 @@ export interface Stats {
   runs: number; completed_runs: number;
   by_agent: CostRow[]; by_provider: CostRow[]; by_role: CostRow[]; by_run: CostRow[];
   agents: { agent: string; steps: number; success_rate: number; average_duration_ms: number | null }[];
+  outcomes: { agent: string; role: string; kind: string; steps: number; judged: number; good: number }[];
+  usd_per_completed_run: number | null; sessions_per_completed_run: number | null;
   first_attempt_failure_rate: number | null; review_defect_rate: number | null; acceptance_rate: number | null;
 }
 

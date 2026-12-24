@@ -89,10 +89,24 @@ pub fn event(kind: &EventKind) -> Option<String> {
             format!("{} {}{why}", paint(Tone::Strong, "==>"), state(*to))
         }
         EventKind::Classified { assessment: a } => {
-            format!(
-                "    {} task, {} complexity, {} risk",
-                a.kind, a.complexity, a.risk
-            )
+            let mut out = format!(
+                "    {} task, {} complexity, {} risk ({} confidence)  {}",
+                a.kind,
+                a.complexity,
+                a.risk,
+                a.confidence,
+                paint(Tone::Dim, &clean(&a.reasons.join("; ")))
+            );
+            if let Some(e) = &a.estimate {
+                let cost = e
+                    .usd
+                    .map_or("cost not known".into(), |usd| format!("${usd:.2}"));
+                out.push_str(&format!(
+                    "\n    {} similar runs took {:.1} sessions, {:.0} minutes, {cost} on average",
+                    e.runs, e.sessions, e.agent_minutes
+                ));
+            }
+            out
         }
         EventKind::Routed {
             role,
@@ -380,13 +394,19 @@ pub fn stats(stats: &Stats) -> String {
         }
         out
     };
+    let known = |n: Option<f64>, text: fn(f64) -> String| n.map_or("no data yet".into(), text);
+    out.push_str(&format!(
+        "Per completed run, failed ones included: {} known cost, {} sessions\n",
+        known(stats.usd_per_completed_run, |n| format!("${n:.4}")),
+        known(stats.sessions_per_completed_run, |n| format!("{n:.1}"))
+    ));
     out.push_str(&table("By provider", &stats.by_provider));
     out.push_str(&table("By role", &stats.by_role));
     out.push_str(&format!(
         "\n{}\n",
         paint(
             Tone::Strong,
-            "Agent            steps  success  average time"
+            "Agent            steps  finished  average time"
         )
     ));
     for a in &stats.agents {
@@ -394,10 +414,23 @@ pub fn stats(stats: &Stats) -> String {
             .average_duration_ms
             .map_or("-".into(), |ms| duration(ms as u64));
         out.push_str(&format!(
-            "{:<16} {:>5}  {:>6.0}%  {time}\n",
+            "{:<16} {:>5}  {:>7.0}%  {time}\n",
             a.agent,
             a.steps,
             a.success_rate * 100.0
+        ));
+    }
+    out.push_str(&format!(
+        "\n{}\n",
+        paint(
+            Tone::Strong,
+            "Work that held up  role          task          held up"
+        )
+    ));
+    for o in stats.outcomes.iter().filter(|o| o.judged > 0) {
+        out.push_str(&format!(
+            "{:<18} {:<13} {:<13} {} of {}\n",
+            o.agent, o.role, o.kind, o.good, o.judged
         ));
     }
     out

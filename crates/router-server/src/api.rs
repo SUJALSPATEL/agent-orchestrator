@@ -7,7 +7,9 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use router_core::{Capabilities, Config, Role, RunRecord, config::ProviderConfig, run::RunRequest};
+use router_core::{
+    Capabilities, Config, Level, Role, RunRecord, config::ProviderConfig, run::RunRequest,
+};
 use router_engine::{Choice, Engine, EngineError, Execution};
 use router_store::{RunView, StoreError};
 use router_workspace::git::ChangedFile;
@@ -120,6 +122,8 @@ pub(crate) struct NewRun {
     role_agents: BTreeMap<Role, String>,
     model: Option<String>,
     max_cost_usd: Option<f64>,
+    complexity: Option<Level>,
+    risk: Option<Level>,
 }
 
 pub(crate) async fn create_run(
@@ -143,6 +147,8 @@ pub(crate) async fn create_run(
         role_agents: new.role_agents,
         model: new.model,
         max_cost_usd: new.max_cost_usd,
+        complexity: new.complexity,
+        risk: new.risk,
     };
     let execution = engine.submit(request).await?;
     Ok((StatusCode::CREATED, Json(s.drive(engine, execution))))

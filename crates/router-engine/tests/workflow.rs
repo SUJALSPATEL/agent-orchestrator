@@ -481,3 +481,43 @@ async fn runs_beyond_the_limit_wait_their_turn_and_can_be_cancelled() {
         run.error
     );
 }
+
+#[tokio::test]
+async fn work_is_measured_by_whether_it_held_up() {
+    let world = World::new().await;
+    let agent = Arc::new(scripted(|task, call| {
+        write(task, if call == 0 { "bad\n" } else { "good\n" });
+        Ok("All tests pass!".into())
+    }));
+    let engine = world.engine(
+        vec![agent],
+        "[profiles.test]\nplan = \"never\"\nreview = \"never\"\n",
+    );
+    let run = world.run(&engine, world.request("Add pagination")).await;
+    let good = async || {
+        let steps = world.store.steps(run.id).await.unwrap();
+        steps.iter().map(|s| s.good).collect::<Vec<_>>()
+    };
+    // The first claim was wrong; the repair made the failing check pass.
+    assert_eq!(good().await[1], Some(true));
+    assert_ne!(good().await[0], Some(true));
+    decide(&engine, run.id, Choice::Reject { comment: None }).await;
+    assert_eq!(good().await[1], Some(false), "the person knows better");
+}
+
+#[tokio::test]
+async fn the_users_judgement_and_the_repository_decide_the_workflow() {
+    let world = World::new().await;
+    let agent = Arc::new(capable());
+    let engine = world.engine(vec![agent.clone()], "");
+    let request = RunRequest {
+        complexity: Some(router_core::Level::Low),
+        risk: Some(router_core::Level::Low),
+        ..world.request("Change password hashing in value.txt")
+    };
+    let run = world.run(&engine, request).await;
+    let found = run.assessment.unwrap();
+    assert_eq!(found.files, ["value.txt"]);
+    assert_eq!(run.state, RunState::AwaitingFinalApproval);
+    assert!(run.plan.is_none(), "an easy task needs no plan");
+}

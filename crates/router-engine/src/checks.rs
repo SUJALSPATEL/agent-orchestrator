@@ -256,7 +256,7 @@ impl Driver<'_> {
     }
 
     /// Stored outcomes of a stage for one tree, the latest of each command.
-    async fn stored(&self, stage: Stage, tree: &str) -> Phase<Vec<Outcome>> {
+    pub async fn stored(&self, stage: Stage, tree: &str) -> Phase<Vec<Outcome>> {
         let mut latest: Vec<Outcome> = Vec::new();
         for test in self.engine.store.tests(self.run.id).await? {
             if test.stage == stage && test.tree == tree {

@@ -3,7 +3,7 @@
 use crate::{Result, Store, StoreError, from_millis, millis, parse_uuid};
 use chrono::{DateTime, Utc};
 use router_core::{
-    Cost, Role, Usage,
+    Cost, Role, TaskKind, Usage,
     handoff::Review,
     testing::TestOutput,
     verification::{Outcome, Stage},
@@ -65,6 +65,11 @@ pub struct StepRecord {
     pub session_id: Option<String>,
     pub output: Option<String>,
     pub error: Option<String>,
+    /// Kind of task it was part of.
+    pub kind: Option<TaskKind>,
+    /// Whether the work held up when checked, reviewed or decided on.
+    pub good: Option<bool>,
+    pub good_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,8 +135,8 @@ impl Store {
         sqlx::query(
             "INSERT OR REPLACE INTO steps (id, run_id, role, agent, provider, model, status, started_at,
                 duration_ms, input_tokens, output_tokens, cached_tokens, cost_kind, cost_usd, tool_calls,
-                session_id, output, error)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                session_id, output, error, kind, outcome, outcome_reason)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(step.id.to_string())
         .bind(step.run_id.to_string())
@@ -151,9 +156,32 @@ impl Store {
         .bind(&step.session_id)
         .bind(redact(&step.output))
         .bind(redact(&step.error))
+        .bind(step.kind.map(TaskKind::as_str))
+        .bind(step.good.map(outcome))
+        .bind(redact(&step.good_reason))
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Records whether the work of a step held up. Later evidence counts more.
+    pub async fn grade_step(&self, id: Uuid, good: bool, reason: &str) -> Result<()> {
+        sqlx::query("UPDATE steps SET outcome = ?, outcome_reason = ? WHERE id = ?")
+            .bind(outcome(good))
+            .bind(self.redactor.redact(reason))
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The step that produced the current content of a run's worktree.
+    pub async fn last_writing_step(&self, run_id: Uuid) -> Result<Option<StepRecord>> {
+        let steps = self.steps(run_id).await?.into_iter().rev();
+        let done = [StepStatus::Succeeded, StepStatus::HandedOff];
+        Ok(steps
+            .into_iter()
+            .find(|s| s.role.writes() && done.contains(&s.status)))
     }
 
     pub async fn steps(&self, run_id: Uuid) -> Result<Vec<StepRecord>> {
@@ -285,6 +313,10 @@ impl Store {
     }
 }
 
+fn outcome(good: bool) -> &'static str {
+    if good { "good" } else { "bad" }
+}
+
 fn read_step(row: &SqliteRow) -> Result<StepRecord> {
     let usd: Option<f64> = row.try_get("cost_usd")?;
     let cost = match (row.try_get::<String, _>("cost_kind")?.as_str(), usd) {
@@ -316,5 +348,13 @@ fn read_step(row: &SqliteRow) -> Result<StepRecord> {
         session_id: row.try_get("session_id")?,
         output: row.try_get("output")?,
         error: row.try_get("error")?,
+        kind: row
+            .try_get::<Option<String>, _>("kind")?
+            .map(|k| k.parse().map_err(StoreError::Invalid))
+            .transpose()?,
+        good: row
+            .try_get::<Option<String>, _>("outcome")?
+            .map(|o| o == "good"),
+        good_reason: row.try_get("outcome_reason")?,
     })
 }

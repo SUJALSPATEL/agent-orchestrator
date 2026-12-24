@@ -6,15 +6,15 @@
 use crate::engine::{Engine, EngineError, Execution, answer_role, remove_check_worktree, worktree};
 use router_agents::Probe;
 use router_core::{
-    EventKind, Role, RunRecord, RunState, TaskKind,
-    classify::classify,
+    Assessment, EventKind, Role, RunRecord, RunState, TaskKind,
+    classify::{assess, classify},
     config::Profile,
     handoff::{Brief, Plan, Review, Verdict},
     run::{RepairCause, WorkspaceInfo},
     verification::{ConcernKind, Stage, Status},
 };
 use router_store::{Heartbeat, LEASE_EXPIRY, Lease, StoreError, Ticket};
-use router_workspace::{GitError, Repo, process::End, verify};
+use router_workspace::{GitError, Repo, process::End, survey::survey, verify};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -228,7 +228,7 @@ impl<'a> Driver<'a> {
         profile.ok_or_else(|| Halt::Attention(format!("profile '{name}' is no longer configured")))
     }
 
-    fn assessment(&self) -> router_core::Assessment {
+    pub fn assessment(&self) -> router_core::Assessment {
         self.run
             .assessment
             .clone()
@@ -310,14 +310,6 @@ impl<'a> Driver<'a> {
 
     async fn discover(&mut self) -> Phase {
         let repo = Repo::at(&self.run.request.repo);
-        if self.run.assessment.is_none() {
-            let assessment = classify(&self.run.request.task);
-            self.event(EventKind::Classified {
-                assessment: assessment.clone(),
-            })
-            .await?;
-            self.run.assessment = Some(assessment);
-        }
         if self.run.workspace.is_none() {
             let id = self.run.short_id();
             self.run.workspace = Some(WorkspaceInfo {
@@ -343,12 +335,20 @@ impl<'a> Driver<'a> {
                 .await?;
         }
 
-        let (profile, assessment) = (self.profile()?, self.assessment());
         if !self.run.request.is_answer_only() {
             // Before any agent, which also means before spending anything on a
             // run whose result could not be checked.
             Box::pin(self.ensure_plan()).await?;
         }
+        if self.run.assessment.is_none() {
+            let assessment = self.assess(&repo).await?;
+            self.event(EventKind::Classified {
+                assessment: assessment.clone(),
+            })
+            .await?;
+            self.run.assessment = Some(assessment);
+        }
+        let (profile, assessment) = (self.profile()?, self.assessment());
         let next = match self.run.request.role {
             Some(role) if !role.writes() => RunState::Answering,
             Some(_) => RunState::Implementing,
@@ -357,6 +357,22 @@ impl<'a> Driver<'a> {
             None => RunState::Implementing,
         };
         Ok(self.go(next, None).await?)
+    }
+
+    async fn assess(&self, repo: &Repo) -> Phase<Assessment> {
+        let (request, base) = (&self.run.request, self.base());
+        let mut facts = survey(repo, &base, &request.task).await?;
+        if let Some(plan) = &self.run.test_plan
+            && !plan.commands.is_empty()
+        {
+            let tree = repo.tree_of(&base).await?;
+            let before = self.stored(Stage::Baseline, &tree).await?;
+            facts.checks = Some(before.iter().all(|o| o.passed));
+        }
+        let mut found = assess(&request.task, &facts, request.complexity, request.risk);
+        let similar = self.engine.store.similar(found.kind, found.complexity);
+        found.estimate = similar.await?;
+        Ok(found)
     }
 
     async fn explore(&mut self) -> Phase {
@@ -506,6 +522,18 @@ impl<'a> Driver<'a> {
         if status == Status::Unverified {
             self.warn("No checks are configured or detected, so this change is unverified. Set verify.commands.").await?;
         }
+        // Failures that nothing is known about are nobody's fault.
+        let worked = match status {
+            Status::Passed | Status::Fixed => Some(true),
+            Status::Failed | Status::Regression | Status::Compromised => Some(false),
+            _ => None,
+        };
+        if let Some(good) = worked
+            && let Some(step) = self.engine.store.last_writing_step(self.run.id).await?
+        {
+            let reason = format!("checks: {}", status.as_str().replace('_', " "));
+            self.engine.store.grade_step(step.id, good, &reason).await?;
+        }
         let marked = verification
             .concerns
             .iter()
@@ -574,11 +602,24 @@ impl<'a> Driver<'a> {
         }
         .reviewer();
         let review = match self.agent(Role::Reviewer, prompt, false).await {
-            Ok(done) => Review {
-                independent: !self.run.authors.contains(&done.agent),
-                reviewer: done.agent,
-                ..Review::parse(&done.text)
-            },
+            Ok(done) => {
+                let review = Review {
+                    independent: !self.run.authors.contains(&done.agent),
+                    reviewer: done.agent,
+                    ..Review::parse(&done.text)
+                };
+                let usable = review.verdict != Verdict::Inconclusive;
+                let reason = if usable {
+                    "a usable review"
+                } else {
+                    "no usable review"
+                };
+                self.engine
+                    .store
+                    .grade_step(done.step, usable, reason)
+                    .await?;
+                review
+            }
             Err(Halt::Attention(why)) => {
                 Review::inconclusive(format!("No review took place: {why}"))
             }

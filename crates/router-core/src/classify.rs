@@ -1,9 +1,24 @@
-//! Keyword-based task assessment.
+//! Task assessment from the wording of the task and facts about the repository.
 //!
 //! Deliberately simple and explainable: no model call is needed to choose an
-//! agent, and every conclusion carries the evidence it was based on.
+//! agent, and every conclusion carries the evidence it was based on. How long
+//! the description is does not matter; a short one can ask for a lot.
 
-use crate::domain::{Assessment, Level, TaskKind};
+use crate::domain::{Assessment, Capability, Level, TaskKind};
+use std::collections::BTreeSet;
+
+/// What is known about the repository in relation to a task.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Facts {
+    pub files: usize,
+    pub code_files: usize,
+    /// Files the task mentions in one way or another.
+    pub named: Vec<String>,
+    /// Commits touching them lately.
+    pub recent_commits: u32,
+    /// Whether there are checks, and whether they passed before the change.
+    pub checks: Option<bool>,
+}
 
 const KINDS: &[(TaskKind, &[&str])] = &[
     (TaskKind::Review, &["review", "audit"]),
@@ -136,7 +151,6 @@ fn hits<'a>(text: &str, phrases: &[&'a str]) -> Vec<&'a str> {
 
 pub fn classify(task: &str) -> Assessment {
     let text = task.to_lowercase();
-    let words = text.split_whitespace().count();
     let mut reasons = Vec::new();
 
     // The earliest keyword wins: "Fix the docs build" is a fix, not a docs task.
@@ -147,7 +161,9 @@ pub fn classify(task: &str) -> Assessment {
                 .into_iter()
                 .map(|p| (text.find(p).unwrap_or(usize::MAX), *kind, p))
         })
-        .min_by_key(|(at, _, _)| *at)
+        .min_by_key(|(at, _, _)| *at);
+    let kind_was_named = kind.is_some();
+    let kind = kind
         .map(|(_, kind, phrase)| {
             reasons.push(format!("kind {kind}: mentions \"{phrase}\""));
             kind
@@ -181,40 +197,171 @@ pub fn classify(task: &str) -> Assessment {
     };
 
     let (complex, trivial) = (hits(&text, COMPLEX), hits(&text, TRIVIAL));
-    let complexity = if kind == TaskKind::Architecture || complex.len() >= 2 || words > 150 {
+    let complexity = if kind == TaskKind::Architecture || complex.len() >= 2 {
         Level::High
-    } else if !complex.is_empty() || words > 40 {
+    } else if !complex.is_empty() {
         Level::Medium
-    } else if !trivial.is_empty() || matches!(kind, TaskKind::Docs | TaskKind::Question) {
+    } else if !trivial.is_empty()
+        || matches!(
+            kind,
+            TaskKind::Docs | TaskKind::Question | TaskKind::Review | TaskKind::Tests
+        )
+    {
         Level::Low
-    } else if words <= 6 && kind == TaskKind::Bugfix {
-        // Too little detail to call it easy.
-        Level::Medium
-    } else if matches!(kind, TaskKind::Feature | TaskKind::Refactor) {
-        Level::Medium
     } else {
-        Level::Low
+        // Features, fixes and refactorings are not easy until shown to be.
+        Level::Medium
     };
-    reasons.push(format!(
-        "complexity {complexity}: {words} words{}{}",
-        if complex.is_empty() {
-            String::new()
-        } else {
-            format!(", mentions {}", complex.join(", "))
-        },
-        if trivial.is_empty() {
-            String::new()
-        } else {
-            format!(", mentions {}", trivial.join(", "))
-        },
-    ));
+    let because = match (complex.is_empty(), trivial.is_empty()) {
+        (false, _) => format!("mentions {}", complex.join(", ")),
+        (_, false) => format!("mentions {}", trivial.join(", ")),
+        _ => format!("usual for a {kind} task"),
+    };
+    reasons.push(format!("complexity {complexity}: {because}"));
 
+    let evidence = usize::from(kind_was_named) + complex.len() + trivial.len() + high.len();
     Assessment {
         kind,
         complexity,
         risk,
+        confidence: if evidence >= 2 {
+            Level::Medium
+        } else {
+            Level::Low
+        },
+        capabilities: Default::default(),
+        files: vec![],
+        estimate: None,
         reasons,
     }
+}
+
+/// Paths in which a mistake is expensive.
+const SENSITIVE: &[&str] = &[
+    "auth",
+    "login",
+    "session",
+    "security",
+    "crypto",
+    "secret",
+    "password",
+    "payment",
+    "billing",
+    "invoice",
+    "migration",
+    "permission",
+    "infra",
+    "terraform",
+    "deploy",
+    "k8s",
+    "workflows",
+];
+
+fn sensitive(path: &str) -> bool {
+    let path = path.to_lowercase();
+    path.split(|c: char| !c.is_alphanumeric()).any(|part| {
+        SENSITIVE
+            .iter()
+            .any(|s| part == *s || part == format!("{s}s"))
+    })
+}
+
+fn area(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// Refines [`classify`] with what the repository shows. `complexity` and
+/// `risk` are the user's own judgement, if they gave one.
+pub fn assess(
+    task: &str,
+    facts: &Facts,
+    complexity: Option<Level>,
+    risk: Option<Level>,
+) -> Assessment {
+    let mut a = classify(task);
+    let read_only = matches!(a.kind, TaskKind::Question | TaskKind::Review);
+    let up = |level: Level| match level {
+        Level::Low => Level::Medium,
+        _ => Level::High,
+    };
+    let areas: BTreeSet<_> = facts.named.iter().map(|f| area(f)).collect();
+    if !facts.named.is_empty() {
+        let shown: Vec<_> = facts.named.iter().take(5).map(String::as_str).collect();
+        a.reasons.push(format!(
+            "concerns {} file(s) in {} folder(s): {}",
+            facts.named.len(),
+            areas.len(),
+            shown.join(", ")
+        ));
+        a.confidence = up(a.confidence);
+    }
+    if !read_only {
+        if areas.len() >= 4 && a.complexity < Level::High {
+            a.complexity = up(a.complexity);
+            a.reasons
+                .push(format!("complexity {}: spans many folders", a.complexity));
+        } else if facts.named.len() == 1
+            && a.complexity == Level::Medium
+            && a.kind == TaskKind::Bugfix
+            && hits(&task.to_lowercase(), COMPLEX).is_empty()
+        {
+            a.complexity = Level::Low;
+            a.reasons.push("complexity low: a fix in one file".into());
+        } else if facts.named.is_empty()
+            && facts.code_files > 2000
+            && a.kind != TaskKind::Docs
+            && a.complexity < Level::High
+        {
+            a.complexity = up(a.complexity);
+            a.reasons.push(format!(
+                "complexity {}: {} code files, and none is named",
+                a.complexity, facts.code_files
+            ));
+        }
+        let delicate: Vec<_> = facts.named.iter().filter(|f| sensitive(f)).collect();
+        if let Some(first) = delicate.first()
+            && a.risk < Level::High
+            && !matches!(a.kind, TaskKind::Docs | TaskKind::Tests)
+        {
+            a.risk = Level::High;
+            a.reasons
+                .push(format!("risk high: {first} is in a sensitive area"));
+        }
+        let raise = |a: &mut Assessment, why: String| {
+            if a.risk == Level::Low {
+                a.risk = Level::Medium;
+                a.reasons.push(format!("risk medium: {why}"));
+            }
+        };
+        if a.kind != TaskKind::Docs {
+            match facts.checks {
+                None if facts.code_files > 0 => {
+                    raise(&mut a, "no checks would notice a mistake".into())
+                }
+                Some(false) => raise(&mut a, "the checks fail already".into()),
+                _ => {}
+            }
+            if facts.recent_commits >= 20 {
+                let n = facts.recent_commits;
+                raise(&mut a, format!("{n} commits touched these files lately"));
+            }
+        }
+    }
+    for (name, own, value) in [
+        ("complexity", complexity, &mut a.complexity),
+        ("risk", risk, &mut a.risk),
+    ] {
+        if let Some(own) = own {
+            *value = own;
+            a.reasons.push(format!("{name} {own}: set by you"));
+        }
+    }
+    if !read_only && a.complexity > Level::Low {
+        // Work of this size goes wrong without trying things out on the way.
+        a.capabilities.insert(Capability::ToolExecution);
+    }
+    a.files = facts.named.clone();
+    a
 }
 
 #[cfg(test)]
@@ -273,5 +420,56 @@ mod tests {
             Level::High
         );
         assert_eq!(classify("Show who authored each post").risk, Level::Low);
+    }
+
+    #[test]
+    fn length_does_not_matter_but_the_repository_does() {
+        let task = "Fix the rounding in the cart";
+        let long = format!("{task}. {}", "This is how it shows. ".repeat(80));
+        assert_eq!(classify(task).complexity, classify(&long).complexity);
+
+        let one = Facts {
+            files: 50,
+            code_files: 40,
+            named: vec!["src/cart.ts".into()],
+            checks: Some(true),
+            ..Default::default()
+        };
+        let a = assess(task, &one, None, None);
+        assert_eq!((a.complexity, a.risk), (Level::Low, Level::Low), "{a:?}");
+        assert!(a.confidence > classify(task).confidence);
+
+        let sensitive = Facts {
+            named: vec!["src/auth/session.ts".into()],
+            ..one.clone()
+        };
+        assert_eq!(assess(task, &sensitive, None, None).risk, Level::High);
+        let everywhere = Facts {
+            named: ["a/x.ts", "b/x.ts", "c/x.ts", "d/x.ts"]
+                .map(String::from)
+                .to_vec(),
+            ..one.clone()
+        };
+        assert_eq!(
+            assess(task, &everywhere, None, None).complexity,
+            Level::High
+        );
+        let untested = Facts {
+            checks: None,
+            ..one
+        };
+        assert_eq!(assess(task, &untested, None, None).risk, Level::Medium);
+    }
+
+    #[test]
+    fn the_users_own_judgement_wins() {
+        let a = assess(
+            "Redesign authentication",
+            &Facts::default(),
+            Some(Level::Low),
+            Some(Level::Low),
+        );
+        assert_eq!((a.complexity, a.risk), (Level::Low, Level::Low));
+        assert!(a.reasons.iter().any(|r| r == "risk low: set by you"));
     }
 }

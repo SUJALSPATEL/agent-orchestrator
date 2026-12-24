@@ -145,6 +145,8 @@ impl Session {
             role_agents: args.assignments.into_iter().collect(),
             model: args.model,
             max_cost_usd: args.max_cost,
+            complexity: args.complexity,
+            risk: args.risk,
         };
         let execution = engine.submit(request).await?;
         if !self.json {

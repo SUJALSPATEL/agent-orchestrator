@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { api, useEvents, useResource } from "../api";
-import { isActive, isWaiting, percent } from "../logic";
+import { dollars, isActive, isWaiting, percent } from "../logic";
 import type { AgentInfo, Check, ConfigInfo, Run, Stats } from "../types";
 import { CostTable, Empty, Panel, Problem, RunList } from "../ui";
 
@@ -20,6 +20,7 @@ function NewRun({ config, agents }: { config: ConfigInfo; agents: Record<string,
       const run = await api<Run>("/runs", "POST", {
         task: value("task") ?? "", repo: value("repo"), profile: value("profile"), role: value("role"),
         agent: value("agent"), max_cost_usd: limit === null ? null : Number(limit),
+        complexity: value("complexity"), risk: value("risk"),
       });
       location.hash = `#/runs/${run.id}`;
     } catch (e) {
@@ -43,6 +44,11 @@ function NewRun({ config, agents }: { config: ConfigInfo; agents: Record<string,
       <label>Agent
         <select name="agent"><option value="">Chosen by policy</option>{enabled.map((id) => <option key={id}>{id}</option>)}</select>
       </label>
+      {(["complexity", "risk"] as const).map((name) => (
+        <label key={name}>{name === "risk" ? "Risk" : "Complexity"}
+          <select name={name}><option value="">Assessed</option>{["low", "medium", "high"].map((l) => <option key={l}>{l}</option>)}</select>
+        </label>
+      ))}
       <label>Cost limit (USD)<input name="max_cost_usd" type="number" min="0.01" step="0.01" placeholder="None" /></label>
       <button className="primary" disabled={busy || enabled.length === 0}>{busy ? "Starting..." : "Start run"}</button>
       {enabled.length === 0 && <p className="hint">No agents are enabled. Enable one under <a href="#/settings">Settings</a>.</p>}
@@ -88,6 +94,7 @@ export function Overview() {
         <>
           <dl className="figures">
             <div><dt>Completed</dt><dd>{s.completed_runs} of {s.runs}</dd></div>
+            <div><dt>Known cost per completed run</dt><dd>{s.usd_per_completed_run === null ? "No data yet" : dollars(s.usd_per_completed_run)}</dd></div>
             <div><dt>First checks failed</dt><dd>{percent(s.first_attempt_failure_rate)}</dd></div>
             <div><dt>Reviews asking for changes</dt><dd>{percent(s.review_defect_rate)}</dd></div>
             <div><dt>Accepted by you</dt><dd>{percent(s.acceptance_rate)}</dd></div>

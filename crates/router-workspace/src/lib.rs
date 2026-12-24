@@ -4,6 +4,7 @@
 pub mod git;
 pub mod integrity;
 pub mod process;
+pub mod survey;
 pub mod verify;
 
 pub use git::{GitError, Repo};

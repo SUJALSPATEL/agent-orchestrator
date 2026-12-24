@@ -10,6 +10,7 @@ use router_core::{
     Capability, Cost, CostTier, EventKind, Role,
     budget::{Budget, Spent},
     config::{Adapter, Profile},
+    handoff::Plan,
     routing::{self, Candidate, Query, RoutingError},
 };
 use router_store::{StepRecord, StepStatus};
@@ -29,6 +30,7 @@ const FLUSH_EVERY: Duration = Duration::from_millis(400);
 pub(crate) struct Done {
     pub text: String,
     pub agent: String,
+    pub step: Uuid,
     pub handoff: Option<PathBuf>,
 }
 
@@ -65,7 +67,7 @@ impl Driver<'_> {
                 self.run.authors.push(agent.clone());
                 self.save().await?;
             }
-            let report = {
+            let (step, report) = {
                 let places = self.places(&agent);
                 let tickets = self.occupy(&places).await?;
                 let limits = (budget.usd_left(&spent), budget.seconds_left(&spent));
@@ -78,6 +80,7 @@ impl Driver<'_> {
                     return Ok(Done {
                         text,
                         agent,
+                        step,
                         handoff: report.handoff,
                     });
                 }
@@ -120,7 +123,11 @@ impl Driver<'_> {
                 () = self.cancel.cancelled() => return Err(Halt::Cancelled),
             };
         }
-        let history = self.engine.store.history(role).await?;
+        let history = self
+            .engine
+            .store
+            .history(role, self.assessment().kind)
+            .await?;
         let today = self.engine.store.sessions_today().await?;
         let used_up = |id: &String| {
             let limit = self.engine.config.agents[id].max_sessions_per_day?;
@@ -141,11 +148,7 @@ impl Driver<'_> {
                 Some((id.clone(), candidate))
             })
             .collect();
-        let assessment = self
-            .run
-            .assessment
-            .clone()
-            .unwrap_or_else(|| router_core::classify::classify(&self.run.request.task));
+        let assessment = self.assessment();
         Ok(routing::route(&Query {
             config: &self.engine.config,
             profile,
@@ -219,7 +222,7 @@ impl Driver<'_> {
         model: Option<String>,
         prompt: &str,
         (usd_left, seconds_left): (Option<f64>, Option<u64>),
-    ) -> Phase<AgentReport> {
+    ) -> Phase<(Uuid, AgentReport)> {
         let engine = self.engine;
         let settings = &engine.config.agents[id];
         let Some(agent) = engine.registry.get(id) else {
@@ -242,6 +245,9 @@ impl Driver<'_> {
             session_id: None,
             output: None,
             error: None,
+            kind: Some(self.assessment().kind),
+            good: None,
+            good_reason: None,
         };
         engine.store.save_step(&step).await?;
         self.event(EventKind::AgentStarted {
@@ -360,6 +366,15 @@ impl Driver<'_> {
         step.session_id = report.session_id.clone();
         step.output = report.result.as_ref().ok().cloned();
         step.error = report.result.as_ref().err().map(ToString::to_string);
+        if role == Role::Planner {
+            // A plan without steps is of little use to whoever follows it.
+            step.good = step
+                .output
+                .as_ref()
+                .map(|o| !Plan::parse(o).steps.is_empty());
+        } else if !role.writes() && role != Role::Reviewer {
+            step.good = step.output.as_ref().map(|o| !o.trim().is_empty());
+        }
         engine.store.save_step(&step).await?;
         self.event(EventKind::AgentFinished {
             step_id: step.id,
@@ -372,7 +387,7 @@ impl Driver<'_> {
             error: step.error,
         })
         .await?;
-        Ok(report)
+        Ok((step.id, report))
     }
 }
 

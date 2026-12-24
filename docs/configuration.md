@@ -109,7 +109,17 @@ max_cost_usd = 3.0
 implementer = ["codex", "deepseek"]   # best first
 ```
 
-`auto` depends on the task's estimated complexity and risk.
+`auto` depends on the task's estimated complexity and risk. The estimate comes from the
+wording of the task, the files it names, how many folders they are spread over, whether they
+are in a sensitive area (such as `auth` or `migrations`) or change often, and whether there
+are working checks. It is made without a model, and every reason is shown. The length of the
+description plays no part. `--complexity` and `--risk` replace it with your own judgement.
+
+Among agents that can do the work, preference, strength, price and past results decide.
+A result is good if the checks passed or you accepted the change, and bad if the checks
+failed, or you rejected it or asked for changes; an agent merely saying it is done counts for
+nothing. Results on the same kind of task are used once there are five of them. Until an
+agent has five results, it is assumed to be like the others. `router stats` shows the numbers.
 
 ## Limits and permissions
 

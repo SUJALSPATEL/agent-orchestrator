@@ -10,7 +10,7 @@ mod measure;
 mod records;
 mod slots;
 
-pub use measure::{AgentStats, CostRow, Stats};
+pub use measure::{AgentStats, CostRow, OutcomeRow, Stats};
 pub use records::{DecisionRecord, StepRecord, StepStatus, TestRecord};
 
 pub use slots::Ticket;
@@ -27,7 +27,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// A lease not renewed for this long belongs to a dead process.
 pub const LEASE_EXPIRY: Duration = Duration::from_secs(20);
@@ -141,6 +141,11 @@ impl Store {
         }
         if version < 3 {
             sqlx::raw_sql(include_str!("schema_v3.sql"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        if version < 4 {
+            sqlx::raw_sql(include_str!("schema_v4.sql"))
                 .execute(&mut *tx)
                 .await?;
         }

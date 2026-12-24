@@ -2,7 +2,11 @@
 //! together, and steps without a price are counted instead of guessed.
 
 use crate::{Result, Store};
-use router_core::{Role, budget::Spent, routing::History};
+use router_core::{
+    Estimate, Level, Role, TaskKind,
+    budget::Spent,
+    routing::{History, MIN_SAMPLES},
+};
 use serde::Serialize;
 use sqlx::{AssertSqlSafe, Row};
 use std::collections::BTreeMap;
@@ -27,6 +31,18 @@ pub struct AgentStats {
     pub average_duration_ms: Option<f64>,
 }
 
+/// Whether work held up, by who did it and what it was.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OutcomeRow {
+    pub agent: String,
+    pub role: String,
+    pub kind: String,
+    pub steps: u32,
+    /// Steps of which the result is known.
+    pub judged: u32,
+    pub good: u32,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Stats {
     pub runs: u32,
@@ -36,6 +52,11 @@ pub struct Stats {
     pub by_role: Vec<CostRow>,
     pub by_run: Vec<CostRow>,
     pub agents: Vec<AgentStats>,
+    pub outcomes: Vec<OutcomeRow>,
+    /// Known cost of all runs, failed ones included, per completed run.
+    pub usd_per_completed_run: Option<f64>,
+    /// Agent sessions of all runs per completed run.
+    pub sessions_per_completed_run: Option<f64>,
     /// Share of runs whose first pass through the checks failed.
     pub first_attempt_failure_rate: Option<f64>,
     /// Share of reviews that did not approve.
@@ -44,7 +65,9 @@ pub struct Stats {
     pub acceptance_rate: Option<f64>,
 }
 
-const FINISHED: &str = "status IN ('succeeded', 'failed')";
+/// 1 if a step's work held up, 0 if it did not, NULL if that is not known.
+const GOOD: &str =
+    "(CASE WHEN status = 'failed' OR outcome = 'bad' THEN 0 WHEN outcome = 'good' THEN 1 END)";
 
 impl Store {
     pub async fn stats(&self) -> Result<Stats> {
@@ -75,6 +98,13 @@ impl Store {
             by_role: self.costs("role").await?,
             by_run: self.costs("run_id").await?,
             agents,
+            outcomes: self.outcomes().await?,
+            usd_per_completed_run: self
+                .rate("SELECT sum(cost_usd) / (SELECT nullif(count(*), 0) FROM runs WHERE state = 'completed') FROM steps")
+                .await?,
+            sessions_per_completed_run: self
+                .rate("SELECT count(*) * 1.0 / (SELECT nullif(count(*), 0) FROM runs WHERE state = 'completed') FROM steps")
+                .await?,
             first_attempt_failure_rate: self
                 .rate("SELECT avg(failed) FROM (SELECT max(NOT passed) AS failed FROM test_results WHERE attempt = 1 AND stage = 'change' GROUP BY run_id)")
                 .await?,
@@ -153,24 +183,89 @@ impl Store {
             .collect()
     }
 
-    /// Recent success per agent in a role, as input to routing.
-    pub async fn history(&self, role: Role) -> Result<BTreeMap<String, History>> {
+    /// Recent results per agent in a role, as input to routing: those for this
+    /// kind of task if there are enough, and otherwise all of them.
+    ///
+    /// Finishing is not enough to count as a success. Work that nothing is
+    /// known about does not count at all.
+    pub async fn history(&self, role: Role, kind: TaskKind) -> Result<BTreeMap<String, History>> {
         let sql = format!(
-            "SELECT agent, count(*) AS samples, coalesce(sum(status = 'succeeded'), 0) AS successes
-             FROM (SELECT agent, status FROM steps WHERE role = ? AND {FINISHED}
-                   ORDER BY started_at DESC LIMIT 200) GROUP BY agent"
+            "SELECT agent, count(*) AS samples, sum(good) AS successes,
+                sum(same) AS kind_samples, sum(good * same) AS kind_successes
+             FROM (SELECT agent, {GOOD} AS good, coalesce(kind = ?, 0) AS same FROM steps
+                   WHERE role = ? AND {GOOD} IS NOT NULL ORDER BY started_at DESC LIMIT 500)
+             GROUP BY agent"
         );
         sqlx::query(AssertSqlSafe(sql))
+            .bind(kind.as_str())
             .bind(role.as_str())
             .fetch_all(&self.pool)
             .await?
             .iter()
             .map(|row| {
-                let history = History {
-                    samples: row.try_get("samples")?,
-                    successes: row.try_get("successes")?,
+                let read = |samples: &str, successes: &str, kind| -> Result<History> {
+                    Ok(History {
+                        samples: row.try_get(samples)?,
+                        successes: row.try_get(successes)?,
+                        kind,
+                    })
+                };
+                let same = read("kind_samples", "kind_successes", Some(kind))?;
+                let history = if same.samples >= MIN_SAMPLES {
+                    same
+                } else {
+                    read("samples", "successes", None)?
                 };
                 Ok((row.try_get("agent")?, history))
+            })
+            .collect()
+    }
+
+    /// What completed runs like this one needed.
+    pub async fn similar(&self, kind: TaskKind, complexity: Level) -> Result<Option<Estimate>> {
+        let row = sqlx::query(
+            "SELECT count(*) AS runs, avg(sessions) AS sessions, avg(ms) AS ms, avg(usd) AS usd
+             FROM (SELECT count(*) AS sessions, total(s.duration_ms) AS ms, sum(s.cost_usd) AS usd
+                   FROM runs r JOIN steps s ON s.run_id = r.id
+                   WHERE r.state = 'completed' AND json_extract(r.data, '$.assessment.kind') = ?
+                     AND json_extract(r.data, '$.assessment.complexity') = ?
+                   GROUP BY r.id ORDER BY r.created_at DESC LIMIT 50)",
+        )
+        .bind(kind.as_str())
+        .bind(complexity.as_str())
+        .fetch_one(&self.pool)
+        .await?;
+        let runs: u32 = row.try_get("runs")?;
+        if runs < 3 {
+            return Ok(None);
+        }
+        Ok(Some(Estimate {
+            runs,
+            sessions: row.try_get("sessions")?,
+            agent_minutes: row.try_get::<f64, _>("ms")? / 60_000.0,
+            usd: row.try_get("usd")?,
+        }))
+    }
+
+    async fn outcomes(&self) -> Result<Vec<OutcomeRow>> {
+        let sql = format!(
+            "SELECT agent, role, coalesce(kind, 'unknown') AS kind, count(*) AS steps,
+                count({GOOD}) AS judged, coalesce(sum({GOOD}), 0) AS good
+             FROM steps WHERE status != 'running' GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
+        );
+        sqlx::query(AssertSqlSafe(sql))
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(OutcomeRow {
+                    agent: row.try_get("agent")?,
+                    role: row.try_get("role")?,
+                    kind: row.try_get("kind")?,
+                    steps: row.try_get("steps")?,
+                    judged: row.try_get("judged")?,
+                    good: row.try_get("good")?,
+                })
             })
             .collect()
     }

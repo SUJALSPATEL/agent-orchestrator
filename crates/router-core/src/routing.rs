@@ -5,7 +5,7 @@
 
 use crate::{
     config::{Config, Profile},
-    domain::{Assessment, Capabilities, Capability, CostTier, Level, Role},
+    domain::{Assessment, Capabilities, Capability, CostTier, Level, Role, TaskKind},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -25,8 +25,20 @@ pub struct Candidate {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct History {
+    /// Pieces of work of which it is known whether they held up.
     pub samples: u32,
     pub successes: u32,
+    /// Set if these are only the ones of this kind.
+    pub kind: Option<TaskKind>,
+}
+
+impl History {
+    /// Points for the score. Two imaginary successes and failures keep a short
+    /// lucky or unlucky series from counting as much as a long record.
+    fn points(&self) -> Option<f64> {
+        let (good, all) = (f64::from(self.successes), f64::from(self.samples));
+        (self.samples >= MIN_SAMPLES).then(|| ((good + 2.0) / (all + 4.0) - 0.5) * 10.0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +166,16 @@ impl Query<'_> {
         candidate.unavailable.clone()
     }
 
+    /// Average points of the agents that have a record, if it is a good one.
+    fn peers(&self) -> f64 {
+        let enabled = self
+            .candidates
+            .iter()
+            .filter(|(id, _)| self.config.agents[*id].enabled);
+        let known: Vec<f64> = enabled.filter_map(|(_, c)| c.history.points()).collect();
+        (known.iter().sum::<f64>() / known.len().max(1) as f64).max(0.0)
+    }
+
     fn score(&self, agent: &str) -> (f64, Vec<String>) {
         let config = &self.config.agents[agent];
         let candidate = &self.candidates[agent];
@@ -210,12 +232,30 @@ impl Query<'_> {
         );
 
         let h = candidate.history;
-        if h.samples >= MIN_SAMPLES {
-            let rate = f64::from(h.successes) / f64::from(h.samples);
-            add(
-                (rate - 0.5) * 8.0,
-                format!("{:.0}% success over {} steps", rate * 100.0, h.samples),
-            );
+        match h.points() {
+            Some(points) => {
+                let kind = h.kind.map_or("task".into(), |k| k.to_string());
+                let text = format!("{} of {} {kind} steps held up", h.successes, h.samples);
+                add(points, text);
+            }
+            // An agent without a record is not worse than the others because
+            // of theirs, or it would never get one.
+            None => add(
+                self.peers(),
+                format!("assumed to be like the others until {MIN_SAMPLES} results are known"),
+            ),
+        }
+        let missing = self
+            .assessment
+            .capabilities
+            .difference(&candidate.capabilities);
+        if self.role.writes() {
+            for capability in missing {
+                add(
+                    -3.0,
+                    format!("lacks {capability}, which helps with this task"),
+                );
+            }
         }
         if self.role == Role::Reviewer && self.authors.iter().any(|a| a == agent) {
             add(-50.0, "wrote this change".into());
@@ -367,6 +407,7 @@ mod tests {
             f.candidates.get_mut(&before).unwrap().history = History {
                 samples,
                 successes: 0,
+                kind: None,
             };
         };
         set(&mut f, MIN_SAMPLES - 1);
@@ -379,6 +420,29 @@ mod tests {
             route(&f.query("economy", Role::Implementer)).unwrap().agent,
             before
         );
+    }
+
+    #[test]
+    fn an_agent_without_a_record_is_not_shut_out_by_good_ones() {
+        let mut f = fixture("Add pagination");
+        let chosen = |f: &Fixture| route(&f.query("economy", Role::Implementer)).unwrap().agent;
+        let first = chosen(&f);
+        for (id, c) in &mut f.candidates {
+            if *id != first {
+                c.history = History {
+                    samples: 50,
+                    successes: 45,
+                    kind: None,
+                };
+            }
+        }
+        assert_eq!(chosen(&f), first, "still tried");
+        f.candidates.get_mut(&first).unwrap().history = History {
+            samples: 6,
+            successes: 1,
+            kind: Some(TaskKind::Feature),
+        };
+        assert_ne!(chosen(&f), first, "until its own results speak against it");
     }
 
     #[test]

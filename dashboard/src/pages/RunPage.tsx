@@ -1,15 +1,21 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { api, useEvents, useResource } from "../api";
-import { cost, duration, isActive, isFinished, isStopped, needsAcceptance, parseDiff, phases, stageLabel, status, statusTone, timeline, type DiffFile, type Entry } from "../logic";
-import type { Choice, Diff, Plan, Review, RunDetail, RunEvent, Step, TestResult, Verification } from "../types";
+import { cost, dollars, duration, isActive, isFinished, isStopped, needsAcceptance, parseDiff, phases, stageLabel, status, statusTone, timeline, type DiffFile, type Entry } from "../logic";
+import type { Assessment, Choice, Diff, Plan, Review, RunDetail, RunEvent, Step, TestResult, Verification } from "../types";
 import { Action, Badge, Empty, Panel, Problem, RunStatus } from "../ui";
+
+function assessed(a: Assessment): string {
+  const e = a.estimate;
+  return `${a.kind} task, ${a.complexity} complexity, ${a.risk} risk${a.confidence ? `, ${a.confidence} confidence` : ""}`
+    + (e ? `. ${e.runs} similar runs took ${e.sessions.toFixed(1)} sessions and ${Math.round(e.agent_minutes)} min on average${e.usd === null ? "" : `, ${dollars(e.usd)}`}` : "");
+}
 
 function describe(event: RunEvent): { text: ReactNode; tone?: "good" | "bad" | "wait"; detail?: string[] } {
   switch (event.type) {
     case "state_changed":
       return { text: <strong>{status({ state: event.to, interrupted: false }).label}{event.reason ? `: ${event.reason}` : ""}</strong> };
     case "classified":
-      return { text: `${event.assessment.kind} task, ${event.assessment.complexity} complexity, ${event.assessment.risk} risk` };
+      return { text: assessed(event.assessment), detail: event.assessment.reasons };
     case "routed":
       return {
         text: <>{event.role} given to <strong>{event.agent}</strong>{event.model && ` (${event.model})`}</>,
@@ -135,7 +141,7 @@ function Steps({ steps }: { steps: Step[] }) {
       <thead><tr><th>Role</th><th>Agent</th><th>Result</th><th>Time</th><th>Tokens in / out</th><th>Tools</th><th>Cost</th></tr></thead>
       <tbody>{steps.map((s) => (
         <tr key={s.id}>
-          <th scope="row">{s.role}</th><td>{s.agent}{s.model && <small>{s.model}</small>}</td><td title={s.error ?? undefined}>{s.status.replace("_", " ")}</td>
+          <th scope="row">{s.role}</th><td>{s.agent}{s.model && <small>{s.model}</small>}</td><td title={s.error ?? s.good_reason ?? undefined}>{s.status.replace("_", " ")}{s.good !== null && <small>{s.good ? "held up" : "did not hold up"}</small>}</td>
           <td>{duration(s.duration_ms)}</td><td>{s.usage.input_tokens?.toLocaleString() ?? "-"} / {s.usage.output_tokens?.toLocaleString() ?? "-"}</td>
           <td>{s.tool_calls}</td><td>{cost(s.cost)}</td>
         </tr>

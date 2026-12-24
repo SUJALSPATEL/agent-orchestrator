@@ -1,5 +1,5 @@
 use router_core::{
-    Cost, EventKind, Role, RunRecord, RunState, Usage, redact::Redactor, run::RunRequest,
+    Cost, EventKind, Role, RunRecord, RunState, TaskKind, Usage, redact::Redactor, run::RunRequest,
 };
 use router_store::{Heartbeat, StepRecord, StepStatus, Store, StoreError};
 use uuid::Uuid;
@@ -25,6 +25,8 @@ fn run(task: &str) -> RunRecord {
         role_agents: Default::default(),
         model: None,
         max_cost_usd: None,
+        complexity: None,
+        risk: None,
     })
 }
 
@@ -48,6 +50,9 @@ fn step(run_id: Uuid, status: StepStatus, cost: Cost) -> StepRecord {
         session_id: None,
         output: Some(format!("used {SECRET}")),
         error: None,
+        kind: None,
+        good: None,
+        good_reason: None,
     }
 }
 
@@ -176,12 +181,14 @@ async fn statistics_keep_reported_estimated_and_unknown_costs_apart() {
     let store = open(&dir).await;
     let r = run("x");
     store.create_run(&r).await.unwrap();
+    let mut steps = Vec::new();
     for (status, cost) in [
         (StepStatus::Succeeded, Cost::Reported { usd: 1.0 }),
         (StepStatus::Failed, Cost::Estimated { usd: 0.5 }),
         (StepStatus::Succeeded, Cost::Subscription),
     ] {
-        store.save_step(&step(r.id, status, cost)).await.unwrap();
+        steps.push(step(r.id, status, cost));
+        store.save_step(steps.last().unwrap()).await.unwrap();
     }
     let stats = store.stats().await.unwrap();
     let row = &stats.by_agent[0];
@@ -192,8 +199,24 @@ async fn statistics_keep_reported_estimated_and_unknown_costs_apart() {
     assert_eq!(row.input_tokens, 15);
     assert_eq!(stats.acceptance_rate, None);
     assert_eq!(store.spent(r.id).await.unwrap().usd(), 1.5);
-    let history = store.history(Role::Implementer).await.unwrap()["a"];
-    assert_eq!((history.samples, history.successes), (3, 2));
+
+    // Having finished says nothing about the result; only the failure counts.
+    let history = async || {
+        let found = store.history(Role::Implementer, TaskKind::Bugfix).await;
+        let h = found.unwrap()["a"];
+        (h.samples, h.successes)
+    };
+    assert_eq!(history().await, (1, 0));
+    store.grade_step(steps[0].id, true, "checks").await.unwrap();
+    store.grade_step(steps[2].id, true, "checks").await.unwrap();
+    assert_eq!(history().await, (3, 2));
+    store
+        .grade_step(steps[2].id, false, "rejected")
+        .await
+        .unwrap();
+    assert_eq!(history().await, (3, 1), "later evidence replaces earlier");
+    let row = &store.stats().await.unwrap().outcomes[0];
+    assert_eq!((row.steps, row.judged, row.good), (3, 3, 1));
 }
 
 #[tokio::test]

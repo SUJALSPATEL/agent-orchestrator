@@ -174,6 +174,8 @@ impl World {
             role_agents: Default::default(),
             model: None,
             max_cost_usd: None,
+            complexity: None,
+            risk: None,
         }
     }
 
