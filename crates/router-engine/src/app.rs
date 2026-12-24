@@ -57,6 +57,10 @@ impl Paths {
     pub fn worktrees(&self) -> PathBuf {
         self.data.join("worktrees")
     }
+    /// Briefs exported for people.
+    pub fn handoffs(&self) -> PathBuf {
+        self.data.join("handoffs")
+    }
     pub fn project_config(repo: &Path) -> PathBuf {
         repo.join(".router").join("config.toml")
     }
@@ -132,7 +136,7 @@ impl App {
 
     pub fn registry(&self, config: &Config) -> Registry {
         let setup = Setup {
-            handoffs: self.paths.data.join("handoffs"),
+            handoffs: self.paths.handoffs(),
             node_worker: find_node_worker(config),
         };
         Registry::from_config(config, &setup)

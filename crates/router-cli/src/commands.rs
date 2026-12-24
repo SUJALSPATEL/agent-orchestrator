@@ -1,7 +1,7 @@
 //! What each command does, in terms of engine operations.
 
 use crate::{Cli, Command, ConfigAction, RunArgs, follow::Follower, render, setup};
-use router_core::{RunRecord, RunState, run::RunRequest};
+use router_core::{RunRecord, RunState, config::History, run::RunRequest};
 use router_engine::{App, Choice, Engine, Execution, Paths, doctor::Status};
 use router_store::RunView;
 use serde::Serialize;
@@ -76,6 +76,22 @@ pub async fn execute(cli: Cli) -> Outcome {
             s.decide(&run, Choice::RequestChanges { comment }).await
         }
         Command::Clean { run, force } => s.clean(run, force).await,
+        Command::Prune {
+            dry_run,
+            older_than,
+        } => {
+            let pruned = match older_than {
+                Some(days) => {
+                    let history = History {
+                        keep_days: Some(days),
+                        ..Default::default()
+                    };
+                    s.app.prune_with(&history, dry_run).await?
+                }
+                None => s.app.prune(dry_run).await?,
+            };
+            s.show(&pruned, || render::pruned(&pruned, dry_run))
+        }
         Command::Agents => s.agents().await,
         Command::Providers => s.providers().await,
         Command::Stats => {
@@ -148,6 +164,9 @@ impl Session {
             complexity: args.complexity,
             risk: args.risk,
         };
+        if let Err(error) = self.app.prune(false).await {
+            tracing::warn!(%error, "old runs could not be deleted");
+        }
         let execution = engine.submit(request).await?;
         if !self.json {
             println!(
@@ -589,6 +608,9 @@ impl Session {
     async fn serve(&self, port: Option<u16>) -> Outcome {
         let config = self.app.config(Some(&self.directory)).await?.config;
         let port = port.unwrap_or(config.server.port);
+        if let Err(error) = self.app.prune(false).await {
+            tracing::warn!(%error, "old runs could not be deleted");
+        }
         let server = router_server::Server::bind(self.app.clone(), self.directory.clone(), port)
             .await
             .map_err(|e| format!("could not listen on 127.0.0.1:{port}: {e}"))?;

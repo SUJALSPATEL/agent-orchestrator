@@ -5,7 +5,10 @@ use router_core::{
     handoff::Review,
     verification::{Stage, Status as VerificationStatus, Verification},
 };
-use router_engine::doctor::{Check, Status};
+use router_engine::{
+    Pruned,
+    doctor::{Check, Status},
+};
 use router_store::{CostRow, RunView, Stats};
 use std::io::IsTerminal;
 
@@ -434,6 +437,29 @@ pub fn stats(stats: &Stats) -> String {
         ));
     }
     out
+}
+
+pub fn pruned(pruned: &Pruned, dry_run: bool) -> String {
+    let verb = if dry_run { "Would delete" } else { "Deleted" };
+    let mut out = format!("{verb} {} run(s).", pruned.runs.len());
+    if dry_run {
+        for id in &pruned.runs {
+            out.push_str(&format!("\n  {}", &id.simple().to_string()[..8]));
+        }
+    }
+    if pruned.trimmed > 0 {
+        out.push_str(&format!(
+            "\nDeleted the output of {} more, keeping their results.",
+            pruned.trimmed
+        ));
+    }
+    for why in &pruned.kept_because {
+        out.push_str(&format!("\nKept {}", clean(why)));
+    }
+    out + &format!(
+        "\nThe history takes {:.1} MB.",
+        pruned.bytes as f64 / (1024.0 * 1024.0)
+    )
 }
 
 #[cfg(test)]

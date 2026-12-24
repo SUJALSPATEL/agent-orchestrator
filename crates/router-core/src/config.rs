@@ -31,6 +31,7 @@ pub struct Config {
     pub permissions: PermissionPolicy,
     pub verify: Verify,
     pub server: Server,
+    pub history: History,
     pub providers: BTreeMap<String, ProviderConfig>,
     pub agents: BTreeMap<String, AgentConfig>,
     pub profiles: BTreeMap<String, Profile>,
@@ -88,6 +89,18 @@ pub struct Verify {
     /// Also run the checks before the first agent starts, to tell failures the
     /// project already had from those a change causes.
     pub baseline: bool,
+}
+
+/// How much to remember. Applies to finished runs only. Unset means forever.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct History {
+    pub keep_days: Option<u32>,
+    pub keep_runs: Option<u32>,
+    /// Oldest runs are deleted until the database is no larger than this.
+    pub max_mb: Option<u32>,
+    /// What agents and checks printed is deleted earlier than the results.
+    pub keep_output_days: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

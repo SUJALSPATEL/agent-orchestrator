@@ -108,6 +108,22 @@ pub async fn git(dir: &Path, args: &[&str]) -> String {
     done.stdout
 }
 
+impl Drop for World {
+    fn drop(&mut self) {
+        // Windows does not delete open files, and the directory goes next.
+        let store = self.store.clone();
+        let close = move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            runtime.unwrap().block_on(async {
+                let _ = tokio::time::timeout(Duration::from_secs(5), store.close()).await;
+            });
+        };
+        let _ = std::thread::spawn(close).join();
+    }
+}
+
 impl World {
     pub async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();

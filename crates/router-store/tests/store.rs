@@ -6,13 +6,37 @@ use uuid::Uuid;
 
 const SECRET: &str = "correct-horse-battery";
 
-async fn open(dir: &tempfile::TempDir) -> Store {
-    Store::open(
-        &dir.path().join("router.db"),
-        Redactor::new([SECRET.to_string()]),
-    )
-    .await
-    .unwrap()
+/// A store that is closed before its directory is deleted.
+struct Opened(Store);
+
+impl std::ops::Deref for Opened {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        &self.0
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        // Windows does not delete open files, and the directory goes next.
+        let store = self.0.clone();
+        let close = move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            runtime.unwrap().block_on(async {
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), store.close()).await;
+            });
+        };
+        let _ = std::thread::spawn(close).join();
+    }
+}
+
+async fn open(dir: &tempfile::TempDir) -> Opened {
+    let path = dir.path().join("router.db");
+    let store = Store::open(&path, Redactor::new([SECRET.to_string()])).await;
+    Opened(store.unwrap())
 }
 
 fn run(task: &str) -> RunRecord {
@@ -56,7 +80,7 @@ fn step(run_id: Uuid, status: StepStatus, cost: Cost) -> StepRecord {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn state_and_events_survive_reopening_and_never_contain_secrets() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir).await;
@@ -98,7 +122,7 @@ async fn state_and_events_survive_reopening_and_never_contain_secrets() {
     store.check().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_lease_holder_can_change_a_run() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir).await;
@@ -140,7 +164,7 @@ async fn only_the_lease_holder_can_change_a_run() {
         .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_transitions_are_refused_and_stopping_remembers_the_phase() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir).await;
@@ -164,7 +188,7 @@ async fn invalid_transitions_are_refused_and_stopping_remembers_the_phase() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_active_run_without_a_live_owner_is_interrupted() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir).await;
@@ -175,7 +199,7 @@ async fn an_active_run_without_a_live_owner_is_interrupted() {
     assert!(store.get_run(r.id).await.unwrap().interrupted);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn statistics_keep_reported_estimated_and_unknown_costs_apart() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir).await;
@@ -219,7 +243,7 @@ async fn statistics_keep_reported_estimated_and_unknown_costs_apart() {
     assert_eq!((row.steps, row.judged, row.good), (3, 3, 1));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_older_database_is_upgraded_without_losing_results() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
@@ -255,5 +279,63 @@ async fn an_older_database_is_upgraded_without_losing_results() {
         let store = Store::open(&path, Redactor::default()).await.unwrap();
         let tests = store.tests(id).await.unwrap();
         assert_eq!((tests.len(), tests[0].stage), (1, Default::default()));
+        store.close().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_finished_runs_are_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir).await;
+    let mut ids = Vec::new();
+    for finish in [true, false, true, true] {
+        let mut r = run("x");
+        let lease = store.create_run(&r).await.unwrap();
+        for (state, needed) in [
+            (RunState::Discovering, true),
+            (RunState::NeedsAttention, true),
+            (RunState::Rejected, finish),
+        ] {
+            if needed {
+                store.transition(&lease, &mut r, state, None).await.unwrap();
+            }
+        }
+        store
+            .save_step(&step(r.id, StepStatus::Succeeded, Cost::Subscription))
+            .await
+            .unwrap();
+        let text = EventKind::AgentText {
+            step_id: Uuid::new_v4(),
+            text: "chatter".into(),
+        };
+        store.append_event(r.id, &text).await.unwrap();
+        store.release(&lease).await.unwrap();
+        ids.push(r.id);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(store.expired(None, None).await.unwrap().is_empty());
+    assert!(store.expired(None, Some(1)).await.unwrap().is_empty());
+    assert_eq!(
+        store.expired(Some(1), None).await.unwrap(),
+        [ids[0], ids[2]]
+    );
+    assert!(
+        !store.forget_run(ids[1]).await.unwrap(),
+        "it can be resumed"
+    );
+    assert!(store.forget_run(ids[0]).await.unwrap());
+    assert!(store.steps(ids[0]).await.unwrap().is_empty());
+
+    assert_eq!(store.forget_output(1).await.unwrap(), 0);
+    assert_eq!(store.forget_output(0).await.unwrap(), 2);
+    let texts = async |id| {
+        let events = store.events_after(0, Some(id), 100).await.unwrap();
+        let said = |k: &EventKind| matches!(k, EventKind::AgentText { .. });
+        events.iter().filter(|e| said(&e.kind)).count()
+    };
+    assert_eq!((texts(ids[1]).await, texts(ids[2]).await), (1, 0));
+    let kept = store.steps(ids[2]).await.unwrap();
+    assert_eq!((kept.len(), &kept[0].output), (1, &None));
+    store.compact().await.unwrap();
+    assert!(store.size().await.unwrap() > 0);
 }

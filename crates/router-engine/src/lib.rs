@@ -9,7 +9,9 @@ mod checks;
 pub mod doctor;
 mod driver;
 mod engine;
+mod retention;
 mod step;
 
 pub use app::{App, LoadedConfig, Paths};
 pub use engine::{Choice, Engine, EngineError, Execution};
+pub use retention::Pruned;

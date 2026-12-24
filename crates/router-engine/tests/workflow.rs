@@ -13,7 +13,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_is_planned_checked_reviewed_and_integrated_only_after_approval() {
     let world = World::new().await;
     let (a, b) = (Arc::new(capable()), Arc::new(capable()));
@@ -61,7 +61,7 @@ async fn a_change_is_planned_checked_reviewed_and_integrated_only_after_approval
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failing_checks_are_repaired_a_bounded_number_of_times_and_then_escalated_once() {
     let world = World::new().await;
     // Claims success every time, and is wrong every time.
@@ -107,7 +107,7 @@ async fn failing_checks_are_repaired_a_bounded_number_of_times_and_then_escalate
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repair_can_succeed_and_review_findings_are_acted_on() {
     let world = World::new().await;
     let a = Arc::new(scripted(|task, call| {
@@ -141,7 +141,7 @@ async fn a_repair_can_succeed_and_review_findings_are_acted_on() {
     assert_eq!(run.review.unwrap().verdict, Verdict::Approve);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn high_risk_plans_wait_for_approval_and_feedback_returns_to_the_planner() {
     let world = World::new().await;
     let a = Arc::new(capable());
@@ -173,7 +173,7 @@ async fn high_risk_plans_wait_for_approval_and_feedback_returns_to_the_planner()
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_agent_takes_over_after_a_failure_unless_one_was_chosen() {
     let world = World::new().await;
     let broken = || {
@@ -196,7 +196,7 @@ async fn another_agent_takes_over_after_a_failure_unless_one_was_chosen() {
     assert!(run.error.unwrap().contains("quota exceeded"));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_only_agents_that_write_are_caught() {
     let world = World::new().await;
     let sneaky = Arc::new(scripted(|task, _| {
@@ -213,7 +213,7 @@ async fn read_only_agents_that_write_are_caught() {
     assert!(run.error.unwrap().contains("read-only"));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancellation_reaches_the_agent_and_the_run_can_be_resumed() {
     let world = World::new().await;
     let stuck = Arc::new(Scripted {
@@ -257,7 +257,7 @@ async fn cancellation_reaches_the_agent_and_the_run_can_be_resumed() {
     assert_eq!(run.state, RunState::AwaitingFinalApproval);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_interrupted_by_a_crash_continues_from_its_last_phase() {
     let world = World::new().await;
     let engine = world.engine(
@@ -288,7 +288,7 @@ async fn a_run_interrupted_by_a_crash_continues_from_its_last_phase() {
     assert_eq!(run.state, RunState::AwaitingFinalApproval);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_cost_limit_stops_further_agents() {
     let world = World::new().await;
     let pricey = Arc::new(Scripted {
@@ -305,7 +305,7 @@ async fn the_cost_limit_stops_further_agents() {
     assert_eq!(pricey.calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approval_does_not_cover_later_edits_or_conflicting_user_changes() {
     let world = World::new().await;
     let engine = world.engine(
@@ -335,7 +335,7 @@ async fn approval_does_not_cover_later_edits_or_conflicting_user_changes() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unverified_changes_are_labelled_and_bad_requests_are_refused_early() {
     let world = World::new().await;
     let engine = world.engine(
@@ -375,7 +375,7 @@ async fn unverified_changes_are_labelled_and_bad_requests_are_refused_early() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_a_planner_easy_work_continues_and_risky_work_waits_for_a_person() {
     let world = World::new().await;
     let cannot_plan = || {
@@ -405,7 +405,7 @@ async fn without_a_planner_easy_work_continues_and_risky_work_waits_for_a_person
     assert!(run.error.unwrap().contains("needs a plan"));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sessions_are_limited_per_run_and_per_day_even_without_a_price() {
     let world = World::new().await;
     let engine = world.engine(
@@ -432,7 +432,7 @@ async fn sessions_are_limited_per_run_and_per_day_even_without_a_price() {
     assert_eq!(b.calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runs_beyond_the_limit_wait_their_turn_and_can_be_cancelled() {
     let world = World::new().await;
     let limits = "[limits]\nmax_concurrent_runs = 1\nmax_queued_runs = 1\n[profiles.test]\nplan = \"never\"\n";
@@ -482,7 +482,7 @@ async fn runs_beyond_the_limit_wait_their_turn_and_can_be_cancelled() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn work_is_measured_by_whether_it_held_up() {
     let world = World::new().await;
     let agent = Arc::new(scripted(|task, call| {
@@ -505,7 +505,7 @@ async fn work_is_measured_by_whether_it_held_up() {
     assert_eq!(good().await[1], Some(false), "the person knows better");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_users_judgement_and_the_repository_decide_the_workflow() {
     let world = World::new().await;
     let agent = Arc::new(capable());

@@ -2,6 +2,7 @@
 
 use router_engine::{App, Paths};
 use router_server::Server;
+use router_store::Store;
 use router_workspace::ProcessSpec;
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
@@ -10,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 struct World {
     dir: tempfile::TempDir,
+    store: Store,
     origin: String,
     token: String,
     http: reqwest::Client,
@@ -24,6 +26,22 @@ async fn git(dir: &Path, args: &[&str]) {
         .await
         .unwrap();
     assert!(done.success(), "{}", done.stderr);
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        // Windows does not delete open files, and the directory goes next.
+        let store = self.store.clone();
+        let close = move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            runtime.unwrap().block_on(async {
+                let _ = tokio::time::timeout(Duration::from_secs(5), store.close()).await;
+            });
+        };
+        let _ = std::thread::spawn(close).join();
+    }
 }
 
 impl World {
@@ -51,6 +69,7 @@ impl World {
         })
         .await
         .unwrap();
+        let store = app.store.clone();
         let server = Server::bind(app, repo, 0).await.unwrap();
         let (origin, token) = (server.origin(), server.token().to_string());
         let (stop, stopped) = oneshot::channel::<()>();
@@ -59,6 +78,7 @@ impl World {
         }));
         Self {
             dir,
+            store,
             origin,
             token,
             http: reqwest::Client::new(),
@@ -97,7 +117,7 @@ impl World {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_can_be_started_followed_decided_and_integrated() {
     let mut world = World::new().await;
     let task = json!({"task": "Add tests for paging", "role_agents": {"implementer": "freebuff"}, "role": "implementer"});
@@ -176,14 +196,14 @@ async fn a_run_can_be_started_followed_decided_and_integrated() {
     );
 
     let _ = world.stop.take().unwrap().send(());
-    tokio::time::timeout(Duration::from_secs(10), world.task)
+    tokio::time::timeout(Duration::from_secs(10), &mut world.task)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn other_origins_hosts_and_callers_without_the_token_are_refused() {
     let world = World::new().await;
     let url = format!("{}/api/runs", world.origin);
@@ -231,7 +251,7 @@ async fn other_origins_hosts_and_callers_without_the_token_are_refused() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn configuration_is_validated_and_never_reveals_header_values() {
     let world = World::new().await;
     let (_, config) = world.call("GET", "/config", None).await;

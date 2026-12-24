@@ -121,6 +121,24 @@ failed, or you rejected it or asked for changes; an agent merely saying it is do
 nothing. Results on the same kind of task are used once there are five of them. Until an
 agent has five results, it is assumed to be like the others. `router stats` shows the numbers.
 
+## History
+
+Everything is kept until you say otherwise:
+
+```toml
+[history]
+keep_output_days = 14   # what agents and checks printed; results and costs stay
+keep_days = 180         # whole runs
+keep_runs = 500
+max_mb = 500
+```
+
+This is applied when a run or the server starts, and by `router prune` (`--dry-run` lists what
+`keep_days` and `keep_runs` would delete; what `max_mb` takes is only known afterwards). Only completed and rejected runs are deleted, together with their worktree and
+branch; anything that can still be continued stays. Results of deleted runs no longer count
+when choosing agents, so prefer `keep_output_days`. Only your global configuration can set
+this, not a repository's.
+
 ## Limits and permissions
 
 ```toml

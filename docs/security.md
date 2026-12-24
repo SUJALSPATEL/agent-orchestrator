@@ -35,6 +35,12 @@ they ask.
 
 ## Where data is kept
 
-Runs, prompts, agent output and test output are stored unencrypted in the data directory
-(`router config path`). `router clean` removes worktrees; delete the data directory to remove
-everything.
+Runs, agent output and test output are stored in the data directory (`router config path`),
+after known secrets have been removed. **They are not encrypted.** Only the permissions of your
+account protect them, from other users and not from programs that you run. An encryption key
+would have to be readable by those programs as well, so encryption here would protect little
+more than full-disk encryption (BitLocker, FileVault, LUKS), which covers your repositories
+too and is what we recommend.
+
+`[history]` limits how long things are kept, `router prune` deletes old runs, `router clean`
+removes worktrees, and deleting the data directory removes everything.

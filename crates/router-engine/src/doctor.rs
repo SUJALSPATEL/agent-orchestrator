@@ -72,6 +72,14 @@ impl App {
             )),
         });
 
+        if let Result::Ok(bytes) = self.store.size().await {
+            let text = format!(
+                "{:.1} MB; not encrypted, protected only by the permissions of your account",
+                bytes as f64 / (1024.0 * 1024.0)
+            );
+            out.push(check("application", "history", Ok, text));
+        }
+
         out.push(match git::version().await {
             Some(version) if version_at_least(&version, 2, 38) => {
                 check("tools", "git", Ok, version)

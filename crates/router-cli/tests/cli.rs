@@ -111,8 +111,14 @@ fn a_task_goes_from_brief_to_integration() {
         json.trim_start().starts_with('{') && json.contains("\"verified\": true"),
         "{json}"
     );
+    // It finished just now, so it is not older than one day.
+    let kept = world.router(&["prune", "--older-than", "1"]).1;
+    assert!(kept.contains("Deleted 0 run(s)"), "{kept}");
     assert!(world.router(&["clean"]).1.contains("Removed 1"));
     assert!(!Path::new(&place).exists());
+    let gone = world.router(&["prune", "--older-than", "0"]).1;
+    assert!(gone.contains("Deleted 1 run(s)"), "{gone}");
+    assert!(world.router(&["runs"]).1.contains("No runs yet"));
 }
 
 #[test]

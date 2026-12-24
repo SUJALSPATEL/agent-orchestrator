@@ -8,6 +8,7 @@
 
 mod measure;
 mod records;
+mod retention;
 mod slots;
 
 pub use measure::{AgentStats, CostRow, OutcomeRow, Stats};
@@ -151,6 +152,12 @@ impl Store {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Closes the files. Without this they close shortly after the last use,
+    /// which is too late for whoever wants to delete them now.
+    pub async fn close(&self) {
+        self.pool.close().await;
     }
 
     /// Runs SQLite's own consistency check.

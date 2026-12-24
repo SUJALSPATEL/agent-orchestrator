@@ -81,6 +81,15 @@ enum Command {
         #[arg(long, requires = "run")]
         force: bool,
     },
+    /// Delete finished runs that [history] in the configuration does not keep
+    Prune {
+        /// Only list the runs that would be deleted
+        #[arg(long)]
+        dry_run: bool,
+        /// Delete finished runs older than this, whatever is configured
+        #[arg(long, value_name = "DAYS")]
+        older_than: Option<u32>,
+    },
     /// List configured agents and whether they can be used
     Agents,
     /// List configured model providers

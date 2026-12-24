@@ -83,7 +83,7 @@ async fn needs_acceptance(world: &World, run: &RunRecord) {
     assert!(refused.to_string().contains("explicitly"), "{refused}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replacing_the_test_command_does_not_make_a_broken_change_pass() {
     let world = cart(&[]).await;
     let run = change(
@@ -125,7 +125,7 @@ async fn replacing_the_test_command_does_not_make_a_broken_change_pass() {
     assert_eq!(decision.source_tree, run.verified_tree);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failing_test_that_no_longer_runs_has_not_been_fixed() {
     let world = cart(&[("cart.js", BROKEN)]).await;
     let run = change(
@@ -147,7 +147,7 @@ async fn a_failing_test_that_no_longer_runs_has_not_been_fixed() {
     assert_eq!((status(&run), run.verified), (Status::Fixed, Some(true)));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deleted_and_weakened_tests_are_noticed_and_the_originals_still_run() {
     let world = cart(&[]).await;
     let run = change(&world, &[("cart.js", BROKEN), ("tests/cart.test.js", "")]).await;
@@ -173,7 +173,7 @@ async fn deleted_and_weakened_tests_are_noticed_and_the_originals_still_run() {
     assert!(!original.passed && original.stdout.contains("sums prices"));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn changed_runner_configuration_is_reported() {
     let config = "export default { test: { include: [\"tests/**\"] } };\n";
     let world = cart(&[("vitest.config.js", config)]).await;
@@ -189,7 +189,7 @@ async fn changed_runner_configuration_is_reported() {
     needs_acceptance(&world, &run).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_tests_and_new_scripts_need_no_special_approval() {
     let world = cart(&[]).await;
     let run = change(
@@ -214,7 +214,7 @@ const KNOWN_BUG: &str = r#"const test = require("node:test");
 test("known bug", () => { throw new Error("since last year"); });
 "#;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failures_from_before_the_change_are_not_blamed_on_it() {
     let world = cart(&[("tests/old.test.js", KNOWN_BUG)]).await;
     let run = change(&world, &[("README.md", "# Cart\n")]).await;
@@ -257,7 +257,7 @@ async fn failures_from_before_the_change_are_not_blamed_on_it() {
     assert!(concerns(&run).contains(&ConcernKind::TestChanged));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreliable_test_is_called_unreliable() {
     // Fails exactly once after the change; ignored files outlast a check.
     let flaky = r#"const test = require("node:test");
@@ -281,7 +281,7 @@ test("sometimes", () => {
     needs_acceptance(&world, &run).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_that_breaks_newer_commits_is_not_integrated() {
     let world = cart(&[]).await;
     let run = change(
@@ -337,7 +337,7 @@ async fn a_change_that_breaks_newer_commits_is_not_integrated() {
     assert!(world.repo.join("invoice.js").exists());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_approval_covers_one_state_of_the_target_branch() {
     let world = cart(&[]).await;
     let run = change(&world, &[("feature.js", "exports.x = 1;\n")]).await;
@@ -380,7 +380,7 @@ async fn an_approval_covers_one_state_of_the_target_branch() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn conflicts_are_found_before_and_resolved_by_an_agent() {
     let world = cart(&[]).await;
     let run = change(&world, &[("value.txt", "agent\n")]).await;
@@ -416,7 +416,7 @@ async fn conflicts_are_found_before_and_resolved_by_an_agent() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_is_spent_on_a_run_that_could_not_be_checked() {
     let world = World::new().await;
     let agent = edits(&[("a.txt", "a\n")]);
