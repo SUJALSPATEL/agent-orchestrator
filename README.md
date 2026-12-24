@@ -16,7 +16,8 @@ discover → explore → plan → implement → test ⇄ repair → review → y
 
 - **Your branch is safe.** Work happens in a separate worktree and is merged only after you
   approve that exact content. If your branch has moved on, the combination is checked first and
-  needs a new approval. The program never pushes, force-resets, stashes or cleans your files.
+  needs a new approval. The program never force-resets, stashes or cleans your files, and
+  pushes nothing unless you approve a change with `--pr`.
 - **Checks decide, not claims.** Your tests run before and after the change, so old failures
   are not blamed on it and new ones are. Editing the tests or how they are run does not help:
   the original ones run too, and you are told. Failures go back to the agent a limited number
@@ -55,6 +56,9 @@ router doctor                   # check the setup, with a fix for each problem
 cd your-project
 router run "Fix the crash when the basket is empty"
 router serve                    # dashboard on 127.0.0.1
+
+router run --issue 12           # work on a GitHub issue
+router approve 1a2b3c4d --pr    # open a pull request instead of merging here
 ```
 
 | Command | Purpose |
@@ -62,12 +66,15 @@ router serve                    # dashboard on 127.0.0.1
 | `run TASK` | Start; `--profile economy`, `--role reviewer`, `--agent codex`, `--assign reviewer=claude`, `--max-cost 2` |
 | `runs`, `inspect`, `logs -f`, `diff` | Look at runs |
 | `approve`, `revise -m "..."`, `reject` | Decide about a plan or a finished change (`approve --accept-concerns` if the checks leave doubts) |
-| `resume`, `cancel`, `clean` | Continue, stop, or remove finished workspaces |
+| `resume`, `cancel`, `clean`, `prune` | Continue, stop, remove finished workspaces, or delete old history |
 | `agents`, `providers`, `stats`, `doctor` | Availability, cost and reliability |
 | `config`, `config path`, `config trust` | Show settings, or accept a project's settings |
 
 Add `--json` for scripts. `run` exits with 0 when it finished or is waiting for you, 2 when it
 needs attention, 130 when cancelled and 1 for errors.
+
+`--issue` and `--pr` use GitHub's own program, [`gh`](https://cli.github.com), which you have
+to install and sign in to. Tested with a stand-in, not yet with the real one.
 
 ## Profiles
 

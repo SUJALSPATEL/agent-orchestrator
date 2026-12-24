@@ -312,6 +312,26 @@ impl Repo {
         self.head().await
     }
 
+    pub async fn config_value(&self, name: &str) -> Result<Option<String>> {
+        let done = self.try_git(&["config", "--get", name]).await?;
+        let value = done.stdout.trim();
+        Ok(Some(value.to_string()).filter(|v| done.success() && !v.is_empty()))
+    }
+
+    /// Publishes one commit as a branch of its own. Never replaces commits
+    /// that are there already, and moves no other branch.
+    pub async fn publish(&self, remote: &str, commit: &str, branch: &str) -> Result<()> {
+        if !branch.starts_with("router/") || remote.starts_with('-') {
+            return Err(GitError::Refused(format!(
+                "'{branch}' is not a branch of this program"
+            )));
+        }
+        let target = format!("{commit}:refs/heads/{branch}");
+        self.git(&["push", "--quiet", "--no-follow-tags", remote, &target])
+            .await?;
+        Ok(())
+    }
+
     /// Whether every commit of `ancestor` is contained in `commit`.
     pub async fn contains(&self, commit: &str, ancestor: &str) -> Result<bool> {
         let done = self

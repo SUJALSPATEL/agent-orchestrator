@@ -63,8 +63,11 @@ pub async fn execute(cli: Cli) -> Outcome {
         Command::Approve {
             run,
             accept_concerns,
+            pr,
         } => {
-            let choice = if accept_concerns {
+            let choice = if pr {
+                Choice::PullRequest { accept_concerns }
+            } else if accept_concerns {
                 Choice::ApproveDespiteConcerns
             } else {
                 Choice::Approve
@@ -142,13 +145,23 @@ impl Session {
     }
 
     async fn run(&self, args: RunArgs) -> Outcome {
-        let task = if args.task == "-" {
-            let mut text = String::new();
-            std::io::stdin().read_to_string(&mut text)?;
-            text
-        } else {
-            args.task
+        let mut task = args.task.unwrap_or_default();
+        if task == "-" {
+            task.clear();
+            std::io::stdin().read_to_string(&mut task)?;
+        }
+        let issue = match args.issue {
+            Some(number) => Some(self.app.issue(&self.directory, number).await?),
+            None => None,
         };
+        if let Some(issue) = &issue {
+            task = format!("Resolve issue #{}. {task}", issue.number);
+            if !self.json {
+                let author = issue.author.as_deref().unwrap_or("somebody");
+                let text = format!("#{} by {author}: {}", issue.number, issue.title);
+                println!("{}", render::clean(&text));
+            }
+        }
         let engine = self.app.engine(&self.directory).await?;
         let request = RunRequest {
             task,
@@ -163,6 +176,7 @@ impl Session {
             max_cost_usd: args.max_cost,
             complexity: args.complexity,
             risk: args.risk,
+            issue,
         };
         if let Err(error) = self.app.prune(false).await {
             tracing::warn!(%error, "old runs could not be deleted");
@@ -284,6 +298,10 @@ impl Session {
             println!();
             match run.state {
                 RunState::Completed => match &run.integrated_commit {
+                    None if run.pull_request.is_some() => {
+                        let url = run.pull_request.as_deref().unwrap_or_default();
+                        println!("Pull request: {}", render::clean(url));
+                    }
                     Some(commit) => println!("Integrated as {}.", &commit[..commit.len().min(10)]),
                     // The answer has already been streamed.
                     None => println!("Done."),

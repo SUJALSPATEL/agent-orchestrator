@@ -90,6 +90,17 @@ impl App {
                 .fix("install git and make sure it is on PATH"),
         });
         let repo = Repo::discover(directory).await;
+        let gh = self.config(None).await.map(|c| c.config.runtime.gh);
+        let gh = gh.unwrap_or_else(|_| "gh".into());
+        out.push(match resolve(&gh) {
+            Some(path) => check("tools", "GitHub CLI", Ok, path.display().to_string()),
+            None => check(
+                "tools",
+                "GitHub CLI",
+                Ok,
+                "not found; only needed for issues and pull requests",
+            ),
+        });
         match &repo {
             Result::Ok(repo) => out.push(match (repo.head().await, repo.dirty_files().await) {
                 (Result::Ok(_), Result::Ok(dirty)) if dirty.is_empty() => check(

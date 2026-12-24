@@ -2,9 +2,9 @@
 
 use crate::engine::{Engine, EngineError};
 use router_agents::{Registry, Setup, find_node_worker};
-use router_core::{Config, redact::Redactor};
+use router_core::{Config, redact::Redactor, run::Issue};
 use router_store::Store;
-use router_workspace::Repo;
+use router_workspace::{Repo, github::GitHub};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
@@ -132,6 +132,13 @@ impl App {
             .trust_config(&key(&path), &digest(&path)?)
             .await?;
         Ok(path)
+    }
+
+    /// Reads an issue with the user's own GitHub program.
+    pub async fn issue(&self, directory: &Path, number: u64) -> Result<Issue, EngineError> {
+        let repo = Repo::discover(directory).await?;
+        let program = self.config(Some(repo.root())).await?.config.runtime.gh;
+        Ok(GitHub { program }.issue(repo.root(), number).await?)
     }
 
     pub fn registry(&self, config: &Config) -> Registry {

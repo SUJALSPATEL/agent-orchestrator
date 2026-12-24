@@ -8,7 +8,9 @@ your user. Use a virtual machine or container for repositories or agents you do 
 - **Your branch.** Agents work in a worktree outside your repository. Integration needs your
   approval, applies only to the exact content that was checked (combined with newer commits
   of your branch, if there are any), and refuses to overwrite
-  uncommitted changes. The program never pushes.
+  uncommitted changes. The program pushes only
+  if you approve a change with `--pr` or "Open pull request": one new branch named `router/...`,
+  never by force, and no other branch.
 - **Reads and writes** through file tools are limited to the worktree, including through
   links. Files named like credentials (`.env`, `*.pem`, `id_rsa` and similar) and changes to
   git metadata are refused.
@@ -44,3 +46,14 @@ too and is what we recommend.
 
 `[history]` limits how long things are kept, `router prune` deletes old runs, `router clean`
 removes worktrees, and deleting the data directory removes everything.
+
+## GitHub
+
+Issues and pull requests go through the `gh` program and its own sign-in; `router` neither asks
+for nor stores a token. Anybody can write an issue, so its text is given to agents as quoted
+material and not as instructions. That lowers the risk of prompt injection and does not remove
+it: read an issue by a stranger before you start a run with it, and look at the diff after.
+
+A pull request contains your task or the issue's number, the results of the checks and the
+reviewer's verdict. It does not contain agent output, prompts or paths of your computer. If
+you accepted open concerns, it is opened as a draft that lists them.

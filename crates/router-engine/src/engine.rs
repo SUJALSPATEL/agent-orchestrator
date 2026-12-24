@@ -38,6 +38,11 @@ pub enum Choice {
     Approve,
     /// Approves although the checks leave open whether the change is right.
     ApproveDespiteConcerns,
+    /// Approves publishing the change as a pull request instead of merging it
+    /// into the local branch.
+    PullRequest {
+        accept_concerns: bool,
+    },
     /// Ends the run without integrating anything.
     Reject {
         comment: Option<String>,
@@ -211,7 +216,14 @@ impl Engine {
             _ if run.state.is_stopped() || run.state == AwaitingHandoff => "stopped",
             state => return Err(EngineError::Invalid(cannot("decided on", state))),
         };
-        let accepting = choice == Choice::ApproveDespiteConcerns;
+        let accepting = matches!(
+            choice,
+            Choice::ApproveDespiteConcerns
+                | Choice::PullRequest {
+                    accept_concerns: true
+                }
+        );
+        let as_pull_request = matches!(choice, Choice::PullRequest { .. });
         let (next, comment) = match (gate, choice) {
             (_, Choice::Reject { comment }) => (Rejected, comment),
             ("plan", Choice::Approve | Choice::ApproveDespiteConcerns) => (Implementing, None),
@@ -219,7 +231,11 @@ impl Engine {
                 run.plan_feedback = Some(comment.clone());
                 (Planning, Some(comment))
             }
-            ("final", Choice::Approve | Choice::ApproveDespiteConcerns) => {
+            (
+                "final",
+                Choice::Approve | Choice::ApproveDespiteConcerns | Choice::PullRequest { .. },
+            ) => {
+                run.as_pull_request = as_pull_request;
                 self.check_unchanged(run).await?;
                 if !accepting && let Some(concerns) = run.open_concerns() {
                     return Err(EngineError::Invalid(format!(

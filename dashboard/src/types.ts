@@ -52,7 +52,7 @@ export interface Run {
   review: Review | null;
   handoff_file: string | null;
   answer: string | null;
-  integrated_commit: string | null;
+  integrated_commit: string | null; pull_request?: string | null;
   error: string | null;
   interrupted: boolean;
 }
@@ -126,4 +126,4 @@ export interface ConfigInfo {
   untrusted: string | null; file: string; text: string;
 }
 export interface Check { area: string; name: string; status: "ok" | "warning" | "problem"; detail: string; fix: string | null }
-export type Choice = { choice: "approve"; accept_concerns?: boolean } | { choice: "reject"; comment?: string } | { choice: "request_changes"; comment: string };
+export type Choice = { choice: "approve"; accept_concerns?: boolean; pull_request?: boolean } | { choice: "reject"; comment?: string } | { choice: "request_changes"; comment: string };

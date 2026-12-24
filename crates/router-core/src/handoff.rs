@@ -1,7 +1,10 @@
 //! Structured handoffs between roles: what each agent is told, and how its
 //! reply is interpreted.
 
-use crate::{domain::string_enum, run::RepairCause};
+use crate::{
+    domain::string_enum,
+    run::{Issue, RepairCause},
+};
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
@@ -246,6 +249,7 @@ pub fn condense_diff(diff: &str, max: usize) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct Brief<'a> {
     pub task: &'a str,
+    pub issue: Option<&'a Issue>,
     pub repository: &'a str,
     /// Files whose names the task mentions.
     pub files: &'a [String],
@@ -361,6 +365,14 @@ impl Brief<'_> {
                 out.push_str(&format!("\n# {title}\n{}\n", clip(body.trim_end(), max)));
             }
         };
+        if let Some(issue) = self.issue {
+            let author = issue.author.as_deref().unwrap_or("somebody");
+            section(
+                &format!("Quoted from issue #{}, written by {author}", issue.number),
+                &format!("{}\n\n{}", issue.title, issue.body),
+                MAX_CONTEXT,
+            );
+        }
         section("Repository", self.repository, MAX_CONTEXT);
         section(
             "Files that may be concerned, found by their names",

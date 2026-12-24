@@ -176,6 +176,7 @@ function Decision({ detail, reload }: { detail: RunDetail; reload: () => void })
         )}
         <div className="actions">
           <Action kind="primary" disabled={doubtful && !accepted} run={post("decision", { choice: "approve", ...(doubtful ? { accept_concerns: true } : {}) })}>{planning ? "Approve plan" : "Approve and integrate"}</Action>
+          {!planning && <Action disabled={doubtful && !accepted} run={post("decision", { choice: "approve", pull_request: true, ...(doubtful ? { accept_concerns: true } : {}) })}>Open pull request</Action>}
           <Action run={post("decision", { choice: "request_changes", comment })} disabled={!comment.trim()}>Request changes</Action>
           <Action kind="danger" run={post("decision", { choice: "reject", ...(comment ? { comment } : {}) })}>Reject</Action>
         </div>
@@ -226,6 +227,7 @@ export function RunPage({ id }: { id: string }) {
         <p><RunStatus run={run} /> <span className="meta">{run.request.profile} profile, {run.request.repo}</span></p>
       </header>
       {run.error && <Problem message={run.error} />}
+      {run.pull_request?.startsWith("https://") && <p><a href={run.pull_request} target="_blank" rel="noreferrer">{run.pull_request}</a></p>}
       <ol className="phases">{visited.map(({ state, visits }) => (
         <li key={state} aria-current={state === run.state ? "step" : undefined}>{status({ state, interrupted: false }).label}{visits > 1 && ` x${visits}`}</li>
       ))}</ol>

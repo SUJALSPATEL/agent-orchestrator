@@ -51,6 +51,7 @@ fn run(task: &str) -> RunRecord {
         max_cost_usd: None,
         complexity: None,
         risk: None,
+        issue: None,
     })
 }
 

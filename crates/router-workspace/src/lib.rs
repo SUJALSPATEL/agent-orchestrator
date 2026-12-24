@@ -2,6 +2,7 @@
 //! child processes, isolated git worktrees and the execution of real checks.
 
 pub mod git;
+pub mod github;
 pub mod integrity;
 pub mod process;
 pub mod survey;

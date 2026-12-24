@@ -11,6 +11,16 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 use uuid::Uuid;
 
+/// An issue that a run is to resolve. Somebody else may have written it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Issue {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub url: String,
+    pub author: Option<String>,
+}
+
 /// What the user asked for. Never changes after submission.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunRequest {
@@ -34,9 +44,33 @@ pub struct RunRequest {
     pub complexity: Option<Level>,
     #[serde(default)]
     pub risk: Option<Level>,
+    #[serde(default)]
+    pub issue: Option<Issue>,
 }
 
 impl RunRequest {
+    /// Everything that says what is wanted, for assessing it.
+    pub fn text(&self) -> String {
+        match &self.issue {
+            Some(i) => format!("{}\n{}\n{}", i.title, self.task, i.body),
+            None => self.task.clone(),
+        }
+    }
+
+    /// One line, for commits and pull requests.
+    pub fn title(&self) -> String {
+        let text = match &self.issue {
+            Some(issue) => &issue.title,
+            None => &self.task,
+        };
+        let line = text.lines().next().unwrap_or_default().trim();
+        if line.chars().count() <= 72 {
+            return line.to_string();
+        }
+        let start: String = line.chars().take(69).collect();
+        format!("{}...", start.trim_end())
+    }
+
     pub fn agent_for(&self, role: Role) -> Option<&str> {
         self.role_agents
             .get(&role)
@@ -143,6 +177,12 @@ pub struct RunRecord {
     pub answer: Option<String>,
     #[serde(default)]
     pub integrated_commit: Option<String>,
+    /// The approval was for a pull request instead of a local merge.
+    #[serde(default)]
+    pub as_pull_request: bool,
+    /// Its address, once it exists.
+    #[serde(default)]
+    pub pull_request: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -178,6 +218,8 @@ impl RunRecord {
             handoff_file: None,
             answer: None,
             integrated_commit: None,
+            as_pull_request: false,
+            pull_request: None,
             error: None,
         }
     }

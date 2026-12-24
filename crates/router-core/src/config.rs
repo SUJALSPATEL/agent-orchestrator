@@ -46,6 +46,8 @@ pub struct Runtime {
     /// Entry point of the Node worker; found automatically when unset.
     pub node_worker: Option<String>,
     pub python: String,
+    /// GitHub's command-line program, for issues and pull requests.
+    pub gh: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

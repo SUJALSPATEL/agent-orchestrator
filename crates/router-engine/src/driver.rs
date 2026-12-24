@@ -15,7 +15,13 @@ use router_core::{
     verification::{ConcernKind, Stage, Status},
 };
 use router_store::{Heartbeat, LEASE_EXPIRY, Lease, StoreError, Ticket};
-use router_workspace::{GitError, Repo, process::End, survey::survey, verify};
+use router_workspace::{
+    GitError, Repo,
+    github::{GitHub, NewPullRequest},
+    process::End,
+    survey::survey,
+    verify,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -233,7 +239,7 @@ impl<'a> Driver<'a> {
         self.run
             .assessment
             .clone()
-            .unwrap_or_else(|| classify(&self.run.request.task))
+            .unwrap_or_else(|| classify(&self.run.request.text()))
     }
 
     pub fn base(&self) -> String {
@@ -247,6 +253,7 @@ impl<'a> Driver<'a> {
     fn brief(&self) -> Brief<'_> {
         Brief {
             task: &self.run.request.task,
+            issue: self.run.request.issue.as_ref(),
             exploration: self.run.exploration.as_deref(),
             plan: self.run.plan.as_ref(),
             files: self
@@ -367,7 +374,7 @@ impl<'a> Driver<'a> {
 
     async fn assess(&self, repo: &Repo) -> Phase<Assessment> {
         let (request, base) = (&self.run.request, self.base());
-        let mut facts = survey(repo, &base, &request.task).await?;
+        let mut facts = survey(repo, &base, &request.text()).await?;
         if let Some(plan) = &self.run.test_plan
             && !plan.commands.is_empty()
         {
@@ -375,7 +382,7 @@ impl<'a> Driver<'a> {
             let before = self.stored(Stage::Baseline, &tree).await?;
             facts.checks = Some(before.iter().all(|o| o.passed));
         }
-        let mut found = assess(&request.task, &facts, request.complexity, request.risk);
+        let mut found = assess(&request.text(), &facts, request.complexity, request.risk);
         let similar = self.engine.store.similar(found.kind, found.complexity);
         found.estimate = similar.await?;
         Ok(found)
@@ -705,7 +712,16 @@ impl<'a> Driver<'a> {
     }
 
     async fn integrate(&mut self) -> Phase {
-        match self.try_integrate().await {
+        let outcome = if self.run.as_pull_request {
+            self.open_pull_request().await
+        } else {
+            self.try_integrate().await
+        };
+        match outcome {
+            Ok(None) if self.run.pull_request.is_some() => {
+                self.run.error = None;
+                Ok(self.go(RunState::Completed, None).await?)
+            }
             Ok(Some(commit)) => {
                 self.run.integrated_commit = Some(commit);
                 self.run.error = None;
@@ -724,6 +740,40 @@ impl<'a> Driver<'a> {
         }
     }
 
+    /// Publishes the approved content and asks for it to be merged.
+    async fn open_pull_request(&mut self) -> Phase<Option<String>> {
+        let (Some(info), Some(tree)) = (self.run.workspace.clone(), self.run.verified_tree.clone())
+        else {
+            return Err(Halt::Attention("there is nothing to publish".into()));
+        };
+        let Some(target) = &info.target_branch else {
+            return Err(GitError::Refused("the run started from a detached HEAD".into()).into());
+        };
+        let title = self.run.request.title();
+        let commit = worktree(&self.run)?.commit_tree(&tree, &title).await?;
+        let repo = Repo::at(&self.run.request.repo);
+        let (remote, base) = repo.upstream(target).await?;
+        repo.publish(&remote, &commit, &info.branch).await?;
+        let redactor = self.engine.store.redactor();
+        let body = redactor.redact(&pull_request_body(&self.run));
+        let new = NewPullRequest {
+            branch: &info.branch,
+            base: &base,
+            title: &redactor.redact(&title),
+            body: &body,
+            // Something is left to be settled before anybody merges this.
+            draft: self.run.open_concerns().is_some(),
+        };
+        let program = self.engine.config.runtime.gh.clone();
+        let url = GitHub { program }
+            .open_pull_request(repo.root(), &new)
+            .await?;
+        let message = format!("Opened {url}");
+        self.event(EventKind::Note { message }).await?;
+        self.run.pull_request = Some(url);
+        Ok(None)
+    }
+
     /// Integrates the approved content and returns the commit, or `None` after
     /// sending the run back for a new decision.
     async fn try_integrate(&mut self) -> Phase<Option<String>> {
@@ -732,7 +782,7 @@ impl<'a> Driver<'a> {
         else {
             return Err(Halt::Attention("there is nothing to integrate".into()));
         };
-        let title = title(&self.run.request.task);
+        let title = self.run.request.title();
         let source = worktree(&self.run)?.commit_tree(&tree, &title).await?;
         let Some(target) = &info.target_branch else {
             return refuse(format!(
@@ -830,7 +880,7 @@ impl<'a> Driver<'a> {
                     return Ok(None);
                 }
                 let snapshot = tree.snapshot().await?;
-                tree.commit_tree(&snapshot, &title(&self.run.request.task))
+                tree.commit_tree(&snapshot, &self.run.request.title())
                     .await?;
                 tree.merge_into_worktree(&head).await?;
                 head
@@ -871,15 +921,39 @@ async fn file_list(tree: &Repo, base: &str) -> Phase<Vec<String>> {
 }
 
 /// First line of the task, short enough for a commit subject.
-fn title(task: &str) -> String {
-    let line = task.lines().next().unwrap_or_default().trim();
-    if line.chars().count() <= 72 {
-        return line.to_string();
+/// For whoever reviews the pull request. Contains what this program knows and
+/// nothing that an agent wrote.
+fn pull_request_body(run: &RunRecord) -> String {
+    let mut out = match &run.request.issue {
+        Some(issue) => format!("Closes #{}.\n", issue.number),
+        None => format!("{}\n", run.request.task.trim()),
+    };
+    out.push_str("\n## Checks\n\n");
+    match &run.verification {
+        Some(v) => {
+            let base = run.workspace.as_ref().map_or("", |w| &w.base_commit);
+            let at = &base[..base.len().min(12)];
+            out.push_str(&format!("{}\n\nCompared with {at}.\n", v.describe()));
+        }
+        None => out.push_str("None were run.\n"),
     }
-    format!(
-        "{}...",
-        line.chars().take(69).collect::<String>().trim_end()
-    )
+    if let Some(review) = &run.review {
+        let whose = if review.independent {
+            "a different agent than the author"
+        } else {
+            "the author itself, so not independent"
+        };
+        let verdict = review.verdict.as_str().replace('_', " ");
+        let findings = review.findings.len();
+        out.push_str(&format!(
+            "\n## Automated review\n\n{verdict}, {findings} finding(s), by {whose}.\n"
+        ));
+    }
+    for role in run.skipped.keys() {
+        out.push_str(&format!("\nNo {role} took part.\n"));
+    }
+    out.push_str("\nWritten by coding agents and approved for publication by a person.\n");
+    out
 }
 
 pub(crate) fn millis(duration: Duration) -> u64 {

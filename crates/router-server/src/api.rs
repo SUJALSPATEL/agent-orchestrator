@@ -124,6 +124,8 @@ pub(crate) struct NewRun {
     max_cost_usd: Option<f64>,
     complexity: Option<Level>,
     risk: Option<Level>,
+    /// Number of a GitHub issue to resolve; `task` may add to it.
+    issue: Option<u64>,
 }
 
 pub(crate) async fn create_run(
@@ -136,8 +138,15 @@ pub(crate) async fn create_run(
         return Err(ApiError::BadRequest("repo must be an absolute path".into()));
     }
     let engine = s.app.engine(&repo).await?;
+    let issue = match new.issue {
+        Some(number) => Some(s.app.issue(&repo, number).await?),
+        None => None,
+    };
     let request = RunRequest {
-        task: new.task,
+        task: match &issue {
+            Some(issue) => format!("Resolve issue #{}. {}", issue.number, new.task),
+            None => new.task,
+        },
         repo,
         profile: new
             .profile
@@ -149,6 +158,7 @@ pub(crate) async fn create_run(
         max_cost_usd: new.max_cost_usd,
         complexity: new.complexity,
         risk: new.risk,
+        issue,
     };
     let execution = engine.submit(request).await?;
     Ok((StatusCode::CREATED, Json(s.drive(engine, execution))))
@@ -213,6 +223,9 @@ pub(crate) enum DecisionBody {
         /// Required if the checks leave open whether the change is right.
         #[serde(default)]
         accept_concerns: bool,
+        /// Open a pull request instead of merging locally.
+        #[serde(default)]
+        pull_request: bool,
     },
     Reject {
         comment: Option<String>,
@@ -229,7 +242,12 @@ pub(crate) async fn decide(
 ) -> Result<Json<RunRecord>> {
     let choice = match body?.0 {
         DecisionBody::Approve {
+            accept_concerns,
+            pull_request: true,
+        } => Choice::PullRequest { accept_concerns },
+        DecisionBody::Approve {
             accept_concerns: true,
+            ..
         } => Choice::ApproveDespiteConcerns,
         DecisionBody::Approve { .. } => Choice::Approve,
         DecisionBody::Reject { comment } => Choice::Reject { comment },

@@ -60,6 +60,10 @@ enum Command {
         /// Approve although the checks leave open whether the change is right
         #[arg(long)]
         accept_concerns: bool,
+        /// Push the change as a branch and open a pull request instead of
+        /// merging it here; needs GitHub's `gh` program
+        #[arg(long)]
+        pr: bool,
     },
     /// End a run without integrating it
     Reject {
@@ -123,7 +127,11 @@ enum Command {
 #[derive(Args)]
 struct RunArgs {
     /// What should be done; `-` reads it from standard input
-    task: String,
+    #[arg(required_unless_present = "issue")]
+    task: Option<String>,
+    /// Resolve this GitHub issue; needs GitHub's `gh` program
+    #[arg(long, value_name = "NUMBER")]
+    issue: Option<u64>,
     #[arg(short, long)]
     profile: Option<String>,
     /// Run one role instead of the whole workflow

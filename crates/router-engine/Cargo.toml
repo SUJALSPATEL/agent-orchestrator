@@ -25,5 +25,9 @@ uuid.workspace = true
 async-trait.workspace = true
 tempfile.workspace = true
 
+# Stands in for GitHub's program in the tests.
+[[example]]
+name = "fake-gh"
+
 [lints]
 workspace = true
