@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+repository = "https://github.com/SUJALSPATEL/agent-orchestrator"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[workspace.dependencies]
+router-core = { path = "crates/router-core" }
+router-store = { path = "crates/router-store" }
+router-workspace = { path = "crates/router-workspace" }
+router-providers = { path = "crates/router-providers" }
+router-agents = { path = "crates/router-agents" }
+router-engine = { path = "crates/router-engine" }
+router-server = { path = "crates/router-server" }
+
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+clap = { version = "4.6", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+process-wrap = { version = "11.1", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "process-group"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "stream", "http2", "system-proxy"] }
+rust-embed = { version = "8.14", features = ["mime-guess"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "sync", "time", "fs", "signal", "net"] }
+tokio-util = { version = "0.7", features = ["codec", "rt"] }
+toml = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Dependencies are not debugged here; dropping their debug info keeps the
+# target directory several times smaller.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+strip = true

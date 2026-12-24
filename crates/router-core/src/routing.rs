@@ -1,0 +1,393 @@
+//! Deterministic agent selection.
+//!
+//! Hard constraints (enabled, role, capabilities, availability, avoidance)
+//! eliminate agents; the rest are ranked by an explainable score.
+
+use crate::{
+    config::{Config, Profile},
+    domain::{Assessment, Capabilities, Capability, CostTier, Level, Role},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use thiserror::Error;
+
+/// Measurements only influence routing once there are enough of them.
+pub const MIN_SAMPLES: u32 = 5;
+
+/// What is currently known about a configured agent.
+#[derive(Debug, Clone, Default)]
+pub struct Candidate {
+    pub capabilities: Capabilities,
+    /// Why the agent cannot be used right now; `None` when it is available.
+    pub unavailable: Option<String>,
+    pub history: History,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct History {
+    pub samples: u32,
+    pub successes: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    pub agent: String,
+    pub reasons: Vec<String>,
+    /// Why each other agent was not chosen.
+    pub rejected: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RoutingError {
+    #[error("agent '{0}' is not defined in the configuration")]
+    Unknown(String),
+    #[error("agent '{agent}' cannot act as {role}: {reason}")]
+    Unsuitable {
+        agent: String,
+        role: Role,
+        reason: String,
+    },
+    #[error("no agents are enabled; run `router init` or enable one under [agents]")]
+    NoneEnabled,
+    #[error("no enabled agent can act as {role}:\n  - {}", .rejected.join("\n  - "))]
+    NoneSuitable { role: Role, rejected: Vec<String> },
+}
+
+pub struct Query<'a> {
+    pub config: &'a Config,
+    pub profile: &'a Profile,
+    pub role: Role,
+    pub assessment: &'a Assessment,
+    pub candidates: &'a BTreeMap<String, Candidate>,
+    /// Chosen by the user. Bypasses preference, never constraints.
+    pub explicit: Option<&'a str>,
+    /// Restricts the choice to the profile's escalation agents.
+    pub escalating: bool,
+    /// Agents that have already failed this step.
+    pub exclude: &'a [String],
+    /// Agents that wrote the code; a reviewer should be someone else.
+    pub authors: &'a [String],
+}
+
+pub fn route(q: &Query<'_>) -> Result<Route, RoutingError> {
+    if let Some(agent) = q.explicit {
+        if !q.config.agents.contains_key(agent) {
+            return Err(RoutingError::Unknown(agent.into()));
+        }
+        if let Some(reason) = q.blocker(agent) {
+            return Err(RoutingError::Unsuitable {
+                agent: agent.into(),
+                role: q.role,
+                reason,
+            });
+        }
+        return Ok(Route {
+            agent: agent.into(),
+            reasons: vec!["selected by the user".into()],
+            rejected: vec![],
+        });
+    }
+    if q.config.enabled_agents().next().is_none() {
+        return Err(RoutingError::NoneEnabled);
+    }
+
+    let mut rejected = Vec::new();
+    let mut ranked = Vec::new();
+    for agent in q.config.agents.keys() {
+        let policy = if q.escalating {
+            (!q.profile.escalation.contains(agent)).then(|| "not an escalation agent".to_string())
+        } else {
+            q.profile
+                .avoid
+                .contains(agent)
+                .then(|| "reserved for escalation by the profile".to_string())
+        };
+        match policy.or_else(|| q.blocker(agent)) {
+            Some(reason) => rejected.push(format!("{agent}: {reason}")),
+            None => ranked.push((q.score(agent), agent)),
+        }
+    }
+    // Highest score first; the name breaks ties so that results are stable.
+    ranked.sort_by(|((a, _), x), ((b, _), y)| b.total_cmp(a).then_with(|| x.cmp(y)));
+    let mut ranked = ranked.into_iter();
+    let Some(((best, reasons), agent)) = ranked.next() else {
+        return Err(RoutingError::NoneSuitable {
+            role: q.role,
+            rejected,
+        });
+    };
+    rejected
+        .extend(ranked.map(|((score, _), a)| format!("{a}: scored {score:.1}, below {best:.1}")));
+    Ok(Route {
+        agent: agent.clone(),
+        reasons,
+        rejected,
+    })
+}
+
+impl Query<'_> {
+    /// A hard reason not to use this agent, if there is one.
+    fn blocker(&self, agent: &str) -> Option<String> {
+        let config = &self.config.agents[agent];
+        if !config.enabled {
+            return Some("disabled".into());
+        }
+        if self.exclude.iter().any(|a| a == agent) {
+            return Some("already failed this step".into());
+        }
+        if !config.roles.is_empty() && !config.roles.contains(&self.role) {
+            return Some(format!("not configured for the {} role", self.role));
+        }
+        let Some(candidate) = self.candidates.get(agent) else {
+            return Some("not probed".into());
+        };
+        let missing: Vec<_> = self
+            .role
+            .required_capabilities()
+            .iter()
+            .filter(|c| !candidate.capabilities.contains(c))
+            .map(|c| c.as_str())
+            .collect();
+        if !missing.is_empty() {
+            return Some(format!("lacks {}", missing.join(", ")));
+        }
+        candidate.unavailable.clone()
+    }
+
+    fn score(&self, agent: &str) -> (f64, Vec<String>) {
+        let config = &self.config.agents[agent];
+        let candidate = &self.candidates[agent];
+        let mut score = 0.0;
+        let mut reasons = Vec::new();
+        let mut add = |points: f64, why: String| {
+            if points != 0.0 {
+                score += points;
+                reasons.push(format!("{points:+.1} {why}"));
+            }
+        };
+
+        let preferred = self.profile.roles.get(&self.role);
+        if let Some(rank) = preferred.and_then(|list| list.iter().position(|a| a == agent)) {
+            add(
+                20.0 - rank as f64 * 3.0,
+                format!("preferred for {} (#{})", self.role, rank + 1),
+            );
+        }
+
+        // Harder work and thinking roles benefit more from a stronger agent.
+        let demand = match self.assessment.complexity {
+            Level::Low => 0.5,
+            Level::Medium => 1.0,
+            Level::High => 2.0,
+        } + if self.assessment.risk == Level::High {
+            0.5
+        } else {
+            0.0
+        } + if matches!(self.role, Role::Planner | Role::Reviewer) {
+            0.5
+        } else {
+            0.0
+        } - if matches!(self.role, Role::Explorer | Role::Summariser) {
+            0.5
+        } else {
+            0.0
+        };
+        add(
+            f64::from(config.strength) * demand,
+            format!("strength {}", config.strength),
+        );
+
+        let price = match config.cost_tier {
+            CostTier::Free => 0.0,
+            CostTier::Low => 1.0,
+            CostTier::Subscription => 1.5,
+            CostTier::Medium => 3.0,
+            CostTier::High => 5.0,
+        };
+        add(
+            -price * self.profile.cost_weight,
+            format!("{} cost", config.cost_tier),
+        );
+
+        let h = candidate.history;
+        if h.samples >= MIN_SAMPLES {
+            let rate = f64::from(h.successes) / f64::from(h.samples);
+            add(
+                (rate - 0.5) * 8.0,
+                format!("{:.0}% success over {} steps", rate * 100.0, h.samples),
+            );
+        }
+        if self.role == Role::Reviewer && self.authors.iter().any(|a| a == agent) {
+            add(-50.0, "wrote this change".into());
+        }
+        // Automation should not stop for a person while an agent can continue.
+        if candidate.capabilities.contains(&Capability::ManualHandoff) {
+            add(-30.0, "needs manual work".into());
+        }
+        (score, reasons)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classify::classify;
+
+    struct Fixture {
+        config: Config,
+        candidates: BTreeMap<String, Candidate>,
+        assessment: Assessment,
+    }
+
+    fn fixture(task: &str) -> Fixture {
+        let toml = r#"
+            [providers.p]
+            base_url = "https://example.com/v1"
+            [agents.cheap]
+            adapter = "model"
+            provider = "p"
+            model = "m"
+            enabled = true
+            cost_tier = "low"
+            strength = 2
+            [agents.claude]
+            enabled = true
+            [agents.codex]
+            enabled = true
+            [agents.copilot]
+            enabled = true
+        "#;
+        let config = Config::load(&[("t".into(), toml.into())]).unwrap();
+        let candidates = config
+            .agents
+            .iter()
+            .map(|(id, a)| {
+                (
+                    id.clone(),
+                    Candidate {
+                        capabilities: a.adapter.capabilities(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        Fixture {
+            config,
+            candidates,
+            assessment: classify(task),
+        }
+    }
+
+    impl Fixture {
+        fn query<'a>(&'a self, profile: &str, role: Role) -> Query<'a> {
+            Query {
+                config: &self.config,
+                profile: &self.config.profiles[profile],
+                role,
+                assessment: &self.assessment,
+                candidates: &self.candidates,
+                explicit: None,
+                escalating: false,
+                exclude: &[],
+                authors: &[],
+            }
+        }
+    }
+
+    #[test]
+    fn economy_avoids_claude_except_for_escalation_or_explicit_choice() {
+        let f = fixture("Redesign the distributed engine architecture");
+        let mut q = f.query("economy", Role::Implementer);
+        assert_ne!(route(&q).unwrap().agent, "claude");
+        q.escalating = true;
+        assert_eq!(route(&q).unwrap().agent, "claude");
+        q.escalating = false;
+        q.explicit = Some("claude");
+        assert_eq!(route(&q).unwrap().agent, "claude");
+    }
+
+    #[test]
+    fn claude_led_plans_with_claude_and_reviews_with_someone_else() {
+        let f = fixture("Implement the new architecture");
+        assert_eq!(
+            route(&f.query("claude-led", Role::Planner)).unwrap().agent,
+            "claude"
+        );
+        assert_eq!(
+            route(&f.query("claude-led", Role::Reviewer)).unwrap().agent,
+            "codex"
+        );
+    }
+
+    #[test]
+    fn reviewer_differs_from_the_author_even_when_the_author_is_preferred() {
+        let f = fixture("Add pagination");
+        let authors = ["codex".to_string()];
+        let q = Query {
+            authors: &authors,
+            ..f.query("claude-led", Role::Reviewer)
+        };
+        assert_ne!(route(&q).unwrap().agent, "codex");
+    }
+
+    #[test]
+    fn missing_capabilities_block_even_an_explicit_choice() {
+        let f = fixture("Review my changes");
+        let q = Query {
+            explicit: Some("copilot"),
+            ..f.query("balanced", Role::Reviewer)
+        };
+        let error = route(&q).unwrap_err().to_string();
+        assert!(error.contains("read_only_mode"), "{error}");
+    }
+
+    #[test]
+    fn unavailable_and_failed_agents_fall_through_with_reasons() {
+        let mut f = fixture("Add pagination");
+        f.candidates.get_mut("codex").unwrap().unavailable = Some("not logged in".into());
+        let exclude = ["cheap".to_string(), "claude".to_string()];
+        let q = Query {
+            exclude: &exclude,
+            ..f.query("balanced", Role::Implementer)
+        };
+        let r = route(&q).unwrap();
+        assert_eq!(r.agent, "copilot");
+        assert!(
+            r.rejected.contains(&"codex: not logged in".to_string()),
+            "{:?}",
+            r.rejected
+        );
+    }
+
+    #[test]
+    fn history_counts_only_after_enough_samples() {
+        let mut f = fixture("Add pagination");
+        let before = route(&f.query("economy", Role::Implementer)).unwrap().agent;
+        let set = |f: &mut Fixture, samples| {
+            f.candidates.get_mut(&before).unwrap().history = History {
+                samples,
+                successes: 0,
+            };
+        };
+        set(&mut f, MIN_SAMPLES - 1);
+        assert_eq!(
+            route(&f.query("economy", Role::Implementer)).unwrap().agent,
+            before
+        );
+        set(&mut f, MIN_SAMPLES * 4);
+        assert_ne!(
+            route(&f.query("economy", Role::Implementer)).unwrap().agent,
+            before
+        );
+    }
+
+    #[test]
+    fn nothing_enabled_is_a_distinct_error() {
+        let mut f = fixture("x");
+        f.config.agents.values_mut().for_each(|a| a.enabled = false);
+        assert_eq!(
+            route(&f.query("balanced", Role::General)),
+            Err(RoutingError::NoneEnabled)
+        );
+    }
+}

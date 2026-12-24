@@ -1,0 +1,86 @@
+# Built-in defaults. Override any key in the global or project configuration.
+default_profile = "balanced"
+
+[runtime]
+node = "node"
+python = "python"
+
+[limits]
+agent_timeout_secs = 1800
+test_timeout_secs = 900
+max_agents_per_step = 3
+
+[verify]
+commands = []
+setup = []
+autodetect = true
+
+[server]
+port = 4517
+
+# Agents are disabled until enabled in your configuration, because enabling one
+# allows repository contents to be sent to it. `router init` does this for you.
+[agents.claude]
+adapter = "claude-sdk"
+pass_env = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]
+cost_tier = "high"
+strength = 5
+
+[agents.codex]
+adapter = "codex-sdk"
+pass_env = ["CODEX_API_KEY", "OPENAI_API_KEY"]
+cost_tier = "subscription"
+strength = 4
+
+[agents.copilot]
+adapter = "acp"
+command = "copilot"
+args = ["--acp", "--stdio"]
+pass_env = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]
+cost_tier = "subscription"
+strength = 3
+
+[agents.freebuff]
+adapter = "manual"
+cost_tier = "free"
+strength = 2
+roles = ["implementer", "debugger"]
+
+[profiles.economy]
+description = "Minimise spending; escalate only when repairs fail."
+explore = "never"
+review = "auto"
+cost_weight = 3.0
+avoid = ["claude"]
+escalation = ["claude"]
+
+[profiles.balanced]
+description = "Inexpensive exploration, capable implementation, independent review."
+cost_weight = 1.0
+escalation = ["claude"]
+
+[profiles.balanced.roles]
+implementer = ["codex"]
+
+[profiles.claude-led]
+description = "Claude plans; cheaper agents implement; another agent reviews."
+plan = "always"
+cost_weight = 1.0
+escalation = ["claude"]
+
+[profiles.claude-led.roles]
+planner = ["claude"]
+reviewer = ["codex"]
+
+[profiles.critical]
+description = "Strong planning, approved plans and independent verification for high-risk work."
+explore = "always"
+plan = "always"
+plan_approval = "always"
+review = "always"
+cost_weight = 0.0
+max_review_repairs = 2
+escalation = ["claude"]
+
+[profiles.critical.roles]
+planner = ["claude"]
