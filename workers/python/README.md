@@ -49,9 +49,33 @@ checks the agents never see. **It uses your real agents and therefore costs mone
 subscription usage.**
 
 ```sh
-uv run router-bench suites/basics agent:codex profile:economy --repeat 3 --output results.jsonl
+uv run router-bench run suites/engineering direct:codex profile:economy profile:balanced \
+  --repeat 5 --output results.jsonl
+uv run router-bench report results.jsonl
 ```
 
-A suite is a directory with `suite.toml` and, per task, `repo/` (the starting point) and
-`grading/` (files added before the check). Results vary between attempts: use `--repeat`, and
-do not draw conclusions from a handful of attempts.
+| Variant | Meaning |
+|---|---|
+| `profile:NAME` | the workflow with this profile |
+| `agent:NAME` | the default profile, with this agent in every role |
+| `direct:NAME` | the agent alone: one attempt, no plan, review or repairs |
+
+`direct` with your strongest agent is what a workflow has to beat. What counts is the cost,
+sessions, tokens and time per *correct* result, so failed attempts make the others more
+expensive. "Wrong but vouched for" counts results that the router's own checks accepted and
+the hidden ones did not. The report says when the results are too few to tell variants
+apart, which is the normal case below some dozens of attempts, and refuses to combine
+results from different suites, versions or systems.
+
+| Suite | Contents |
+|---|---|
+| `basics` | two small tasks to check a setup |
+| `engineering` | a failure that was there before, a cause that others share, a test that has to change |
+
+A suite is a directory with `suite.toml` and, per task, `repo/` (the starting point),
+`grading/` (files added before the check) and `solution/` (files that solve it, only used to
+test the suite itself). `visible` in `suite.toml` states the project's own checks, which the
+router runs. These suites are small and written for this project: they show
+whether a setup works, not how good a model is. Add tasks from your own repositories to
+learn something about those. No results are published here, because none have been
+collected yet.

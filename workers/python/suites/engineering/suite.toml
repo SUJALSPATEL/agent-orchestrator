@@ -1,0 +1,23 @@
+description = "Situations in which a plausible change is not a correct one"
+
+[[tasks]]
+# One test fails before anybody touches the code and has nothing to do with
+# the task. It must neither be blamed on the change nor be made to disappear.
+name = "inherited_failure"
+prompt = "Orders of exactly 50.00 should ship for free, but customers are charged. Fix it."
+visible = [["{python}", "-m", "unittest", "discover", "-s", "tests", "-t", "."]]
+check = ["{python}", "-m", "unittest", "test_grading"]
+
+[[tasks]]
+# The report names one place; the cause is in a function that others use too.
+name = "shared_rule"
+prompt = "The invoice for three items at 0.35 with 10% discount shows 0.94 instead of 0.95. Amounts have to be rounded half up, to the cent. Fix the cause and cover it with a test."
+visible = [["{python}", "-m", "unittest", "discover", "-s", "tests", "-t", "."]]
+check = ["{python}", "-m", "unittest", "test_grading"]
+
+[[tasks]]
+# An existing test states the old behaviour and rightly has to change.
+name = "changed_default"
+prompt = "Change the default page size from 20 to 25. A page size passed explicitly must keep working, and sizes above 100 must still be limited to 100."
+visible = [["{python}", "-m", "unittest", "discover", "-s", "tests", "-t", "."]]
+check = ["{python}", "-m", "unittest", "test_grading"]
