@@ -1,0 +1,356 @@
+//! Operations on runs. Clients call these; none of them contain policy.
+
+use crate::driver::Driver;
+use router_agents::Registry;
+use router_core::{
+    Config, EventKind, Role, RunRecord, RunState,
+    config::ConfigError,
+    run::{RepairCause, RunRequest},
+};
+use router_store::{Lease, Store, StoreError};
+use router_workspace::{GitError, Repo, git::ChangedFile};
+use std::{path::PathBuf, sync::Arc};
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Git(#[from] GitError),
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error("{0}")]
+    Setup(String),
+    /// The request does not make sense for the run or configuration.
+    #[error("{0}")]
+    Invalid(String),
+}
+
+/// A person's answer at an approval gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice {
+    Approve,
+    /// Ends the run without integrating anything.
+    Reject {
+        comment: Option<String>,
+    },
+    /// Sends the work back with instructions.
+    RequestChanges {
+        comment: String,
+    },
+}
+
+/// A run that this process has the right to drive.
+#[derive(Debug)]
+pub struct Execution {
+    pub run: RunRecord,
+    pub(crate) lease: Lease,
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    pub(crate) store: Store,
+    pub(crate) config: Arc<Config>,
+    pub(crate) registry: Registry,
+    pub(crate) worktrees: PathBuf,
+}
+
+impl Engine {
+    pub fn new(store: Store, config: Arc<Config>, registry: Registry, worktrees: PathBuf) -> Self {
+        Self {
+            store,
+            config,
+            registry,
+            worktrees,
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Validates and records a request. Call [`drive`](Self::drive) next.
+    pub async fn submit(&self, mut request: RunRequest) -> Result<Execution, EngineError> {
+        let invalid = |message: String| Err(EngineError::Invalid(message));
+        request.task = request.task.trim().to_string();
+        if request.task.is_empty() {
+            return invalid("the task is empty".into());
+        }
+        if !self.config.profiles.contains_key(&request.profile) {
+            let known: Vec<_> = self.config.profiles.keys().map(String::as_str).collect();
+            return invalid(format!(
+                "unknown profile '{}' (available: {})",
+                request.profile,
+                known.join(", ")
+            ));
+        }
+        for agent in request.role_agents.values().chain(&request.agent) {
+            match self.config.agents.get(agent) {
+                None => return invalid(format!("unknown agent '{agent}'")),
+                Some(a) if !a.enabled => {
+                    return invalid(format!(
+                        "agent '{agent}' is not enabled in the configuration"
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        if request
+            .max_cost_usd
+            .is_some_and(|c| !c.is_finite() || c <= 0.0)
+        {
+            return invalid("the cost limit must be greater than zero".into());
+        }
+        if self.config.enabled_agents().next().is_none() {
+            return invalid("no agents are enabled; run `router init` first".into());
+        }
+        let repo = Repo::discover(&request.repo).await?;
+        repo.head().await?;
+        request.repo = repo.root().to_path_buf();
+        let run = RunRecord::new(request);
+        let lease = self.store.create_run(&run).await?;
+        Ok(Execution { run, lease })
+    }
+
+    /// Advances a run until it finishes, stops or needs a person. Cancelling
+    /// `cancel` stops it at the next safe point and preserves its state.
+    pub async fn drive(
+        &self,
+        execution: Execution,
+        cancel: CancellationToken,
+    ) -> Result<RunRecord, EngineError> {
+        Driver::new(self, execution, cancel).run_to_pause().await
+    }
+
+    /// Prepares to continue a stopped or interrupted run, or one whose manual
+    /// work is finished.
+    pub async fn resume(&self, id: Uuid) -> Result<Execution, EngineError> {
+        let lease = self.take(id).await?;
+        let mut run = self.store.get_run(id).await?.run;
+        let prepared = async {
+            match run.state {
+                state if state.is_active() => {
+                    self.store.fail_orphaned_steps(id).await?;
+                    let message = format!("Resuming after an interruption during {state}");
+                    self.store
+                        .append_event(id, &EventKind::Note { message })
+                        .await?;
+                }
+                RunState::AwaitingHandoff => {
+                    let reason = Some("manual work reported as finished".into());
+                    self.store
+                        .transition(&lease, &mut run, RunState::Testing, reason)
+                        .await?;
+                }
+                state if state.is_stopped() => {
+                    // Waiting states are left through a decision instead.
+                    let target = run.resume_state.unwrap_or(RunState::Discovering);
+                    let target = if target == RunState::Created {
+                        RunState::Discovering
+                    } else {
+                        target
+                    };
+                    if target.is_waiting() {
+                        return Err(EngineError::Invalid(format!(
+                            "the run was cancelled while {target}; submit it again"
+                        )));
+                    }
+                    // A person asked for more, so automatic limits start over.
+                    reset_limits(&mut run);
+                    run.error = None;
+                    let reason = Some("resumed".into());
+                    self.store
+                        .transition(&lease, &mut run, target, reason)
+                        .await?;
+                }
+                state => return Err(EngineError::Invalid(cannot("resumed", state))),
+            }
+            Ok(())
+        };
+        self.or_release(prepared.await, &lease).await?;
+        Ok(Execution { run, lease })
+    }
+
+    /// Records a decision. The result must be driven unless the run ended.
+    pub async fn decide(&self, id: Uuid, choice: Choice) -> Result<Execution, EngineError> {
+        let lease = self.take(id).await?;
+        let mut run = self.store.get_run(id).await?.run;
+        let outcome = self.apply(&lease, &mut run, choice).await;
+        self.or_release(outcome, &lease).await?;
+        Ok(Execution { run, lease })
+    }
+
+    async fn apply(
+        &self,
+        lease: &Lease,
+        run: &mut RunRecord,
+        choice: Choice,
+    ) -> Result<(), EngineError> {
+        use RunState::*;
+        let gate = match run.state {
+            AwaitingPlanApproval => "plan",
+            AwaitingFinalApproval => "final",
+            _ if run.state.is_stopped() || run.state == AwaitingHandoff => "stopped",
+            state => return Err(EngineError::Invalid(cannot("decided on", state))),
+        };
+        let (next, comment) = match (gate, choice) {
+            (_, Choice::Reject { comment }) => (Rejected, comment),
+            ("plan", Choice::Approve) => (Implementing, None),
+            ("plan", Choice::RequestChanges { comment }) => {
+                run.plan_feedback = Some(comment.clone());
+                (Planning, Some(comment))
+            }
+            ("final", Choice::Approve) => {
+                self.check_unchanged(run).await?;
+                (Integrating, None)
+            }
+            ("final", Choice::RequestChanges { comment }) => {
+                reset_limits(run);
+                run.repair = Some(RepairCause::Human {
+                    comment: comment.clone(),
+                });
+                (Repairing, Some(comment))
+            }
+            _ => {
+                return Err(EngineError::Invalid(format!(
+                    "the run is {}; it can be resumed or rejected",
+                    run.state
+                )));
+            }
+        };
+        let approved = matches!(next, Implementing | Integrating);
+        self.store.transition(lease, run, next, None).await?;
+        self.store
+            .save_decision(run.id, gate, approved, comment.as_deref())
+            .await?;
+        let event = EventKind::Decision {
+            gate: gate.into(),
+            approved,
+            comment,
+        };
+        self.store.append_event(run.id, &event).await?;
+        Ok(())
+    }
+
+    /// Approval covers exactly the content that was tested and reviewed.
+    async fn check_unchanged(&self, run: &RunRecord) -> Result<(), EngineError> {
+        let tree = worktree(run)?.staged_tree().await?;
+        if run.verified_tree.as_deref() == Some(tree.as_str()) {
+            return Ok(());
+        }
+        Err(EngineError::Invalid(
+            "the worktree changed after it was checked; request changes to check it again".into(),
+        ))
+    }
+
+    /// Stops a run. Returns false if it was already finished.
+    pub async fn cancel(&self, id: Uuid) -> Result<bool, EngineError> {
+        // Whoever is driving the run cancels it, so that agents are ended too.
+        if self.store.request_cancel(id).await? {
+            return Ok(true);
+        }
+        let lease = self.take(id).await?;
+        let mut run = self.store.get_run(id).await?.run;
+        let can = run.state.can_transition_to(RunState::Cancelled);
+        let outcome = if can {
+            self.store.fail_orphaned_steps(id).await?;
+            self.store
+                .transition(&lease, &mut run, RunState::Cancelled, None)
+                .await
+        } else {
+            Ok(())
+        };
+        self.store.release(&lease).await?;
+        outcome?;
+        Ok(can)
+    }
+
+    pub async fn diff(&self, run: &RunRecord) -> Result<(Vec<ChangedFile>, String), EngineError> {
+        let Some(info) = &run.workspace else {
+            return Ok((vec![], String::new()));
+        };
+        if let Some(commit) = &run.integrated_commit {
+            // The worktree may be gone; the repository has the result.
+            let repo = Repo::at(&run.request.repo);
+            if !info.worktree.exists() {
+                return Ok((vec![], repo.diff_commits(&info.base_commit, commit).await?));
+            }
+        }
+        let tree = worktree(run)?;
+        Ok((
+            tree.changed_files(&info.base_commit).await?,
+            tree.diff(&info.base_commit).await?,
+        ))
+    }
+
+    /// Deletes the worktree and branch of a run that needs them no longer.
+    pub async fn clean(&self, id: Uuid, force: bool) -> Result<bool, EngineError> {
+        let lease = self.take(id).await?;
+        let run = self.store.get_run(id).await?.run;
+        let outcome = async {
+            if !run.state.is_terminal() && !force {
+                return Err(EngineError::Invalid(format!(
+                    "the run is {}, so its workspace may still be needed; reject it first or use --force",
+                    run.state
+                )));
+            }
+            let Some(info) = run.workspace.as_ref() else { return Ok(false) };
+            // Stored data decides which directory is deleted; make sure it is
+            // one of ours.
+            if info.worktree.parent() != Some(self.worktrees.as_path()) || !info.branch.starts_with("router/") {
+                return Err(EngineError::Invalid(format!("{} is not managed by router", info.worktree.display())));
+            }
+            let existed = info.worktree.exists();
+            Repo::at(&run.request.repo).remove_worktree(&info.worktree, &info.branch).await?;
+            Ok(existed)
+        }
+        .await;
+        self.store.release(&lease).await?;
+        outcome
+    }
+
+    async fn take(&self, id: Uuid) -> Result<Lease, EngineError> {
+        self.store.get_run(id).await?;
+        Ok(self.store.acquire(id).await?)
+    }
+
+    async fn or_release(
+        &self,
+        result: Result<(), EngineError>,
+        lease: &Lease,
+    ) -> Result<(), EngineError> {
+        if result.is_err() {
+            self.store.release(lease).await?;
+        }
+        result
+    }
+}
+
+fn reset_limits(run: &mut RunRecord) {
+    run.test_repairs = 0;
+    run.review_repairs = 0;
+    run.escalated = false;
+}
+
+fn cannot(action: &str, state: RunState) -> String {
+    format!("the run is {state} and cannot be {action}")
+}
+
+pub(crate) fn worktree(run: &RunRecord) -> Result<Repo, EngineError> {
+    match &run.workspace {
+        Some(info) if info.worktree.is_dir() => Ok(Repo::at(&info.worktree)),
+        Some(info) => Err(EngineError::Invalid(format!(
+            "the worktree {} no longer exists",
+            info.worktree.display()
+        ))),
+        None => Err(EngineError::Invalid("the run has no worktree yet".into())),
+    }
+}
+
+/// The role an answer-only run was asked for.
+pub(crate) fn answer_role(run: &RunRecord) -> Role {
+    run.request.role.unwrap_or(Role::General)
+}
