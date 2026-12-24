@@ -165,8 +165,20 @@ impl Peer {
         method: &str,
         params: Value,
     ) -> Result<Value, CallError> {
-        let (mut handler, cancel) = (NoHandler, CancellationToken::new());
-        let call = self.call(method, params, &mut handler, &cancel, None);
+        self.call_within_and(limit, method, params, &mut NoHandler)
+            .await
+    }
+
+    /// The same, for calls during which the child has something to say.
+    pub async fn call_within_and(
+        &mut self,
+        limit: Duration,
+        method: &str,
+        params: Value,
+        handler: &mut dyn Handler,
+    ) -> Result<Value, CallError> {
+        let cancel = CancellationToken::new();
+        let call = self.call(method, params, handler, &cancel, None);
         match tokio::time::timeout(limit, call).await {
             Ok(result) => result,
             Err(_) => Err(self

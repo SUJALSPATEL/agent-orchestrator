@@ -50,6 +50,14 @@ A local Ollama server works the same way, without a key:
 `base_url = "http://127.0.0.1:11434/v1"`. The model must support tool calls. Further
 provider keys: `timeout_secs`, `streaming`, `tools`, `headers`, `extra_body`.
 
+`options = { context_tokens = 100000, max_turns = 80 }` on such an agent are the defaults. Every
+turn sends the whole conversation again, so once it exceeds `context_tokens` (estimated), the
+oldest tool results are dropped from it. Set it below what your model accepts.
+
+Temporary failures are retried, and so are replies that break off. If the provider asks for a
+wait of over a minute, or reports that your credit is used up, the next suitable agent takes
+over instead.
+
 ## Checks
 
 ```toml

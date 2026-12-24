@@ -45,11 +45,22 @@ pass_env = ["MY_AGENT_TOKEN"]
 enabled = true
 ```
 
+`model` selects one of the models the agent offers over ACP. If it does not offer that model,
+the step fails with the list of those it has, instead of quietly using another.
+
 Permission requests are answered from the policy. An agent that acts without asking cannot be
 stopped by it, so ACP agents are not offered read-only roles by default.
 
 - **Copilot:** install [Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli)
-  and sign in by running `copilot` once.
+  and sign in by running `copilot` once. GitHub calls its ACP support a public preview. It
+  documents that the tools of a session can only be limited when the server starts, so this is
+  what makes it usable for reading roles such as reviews (not tried with the real product):
+
+  ```toml
+  [agents.copilot]
+  enabled = true
+  options = { read_only_args = ["--available-tools=view"] }
+  ```
 - **Antigravity:** needs its CLI (`agy`), not only the desktop app; sign in with
   `agy acp --login`. Google documents `agy acp` for any ACP client, but posts in
   [Google's forum](https://discuss.ai.google.dev/t/can-a-local-ai-coordinator-launch-the-official-antigravity-cli-with-subscription-sign-in/186246)

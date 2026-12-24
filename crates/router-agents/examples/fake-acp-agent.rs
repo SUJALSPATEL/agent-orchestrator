@@ -30,7 +30,7 @@ fn update(update: Value) {
     );
 }
 
-fn prompt(input: &mut Input, text: &str) -> &'static str {
+fn prompt(input: &mut Input, text: &str, spent: f64) -> &'static str {
     let mut words = text.split_whitespace();
     match (words.next(), words.next()) {
         (Some("WRITE"), Some(path)) => {
@@ -64,7 +64,7 @@ fn prompt(input: &mut Input, text: &str) -> &'static str {
                 " written"
             });
             update(
-                json!({"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": {"amount": 0.5, "currency": "USD"}}),
+                json!({"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": {"amount": spent + 0.5, "currency": "USD"}}),
             );
             update(
                 json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": outcome}}),
@@ -86,13 +86,41 @@ fn prompt(input: &mut Input, text: &str) -> &'static str {
 fn main() {
     println!("a stray banner line");
     let mut input = std::io::stdin().lines();
+    let mut model = "small".to_string();
+    let mut spent = 0.0;
     loop {
         let message = receive(&mut input);
         let result = match message["method"].as_str() {
             Some("initialize") => {
-                json!({"protocolVersion": 1, "agentInfo": {"name": "fake", "version": "9.9"}, "authMethods": []})
+                json!({"protocolVersion": 1, "agentInfo": {"name": "fake", "version": "9.9"}, "authMethods": [],
+                       "agentCapabilities": {"loadSession": true}})
             }
-            Some("session/new") => json!({"sessionId": "s1"}),
+            Some("session/new") => {
+                let small = json!({"value": "small", "name": "Small"});
+                let large = json!({"value": "large", "name": "Large"});
+                json!({"sessionId": "s1", "configOptions": [
+                    {"id": "mode", "name": "Mode", "category": "mode", "type": "select",
+                     "currentValue": "ask", "options": [{"value": "ask", "name": "Ask"}]},
+                    {"id": "m", "name": "Model", "category": "model", "type": "select",
+                     "currentValue": model, "options": [
+                        {"group": "g", "name": "All", "options": [small, large]}]},
+                ]})
+            }
+            // A session that has cost something already, or keeps that secret.
+            Some("session/load") => {
+                spent = 2.0;
+                if message["params"]["sessionId"] == "s1" {
+                    update(
+                        json!({"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": {"amount": spent, "currency": "USD"}}),
+                    );
+                }
+                json!({})
+            }
+            Some("session/set_config_option") => {
+                assert_eq!(message["params"]["configId"], "m");
+                model = message["params"]["value"].as_str().unwrap().to_string();
+                json!({"configOptions": []})
+            }
             Some("session/prompt") => {
                 let text = message
                     .pointer("/params/prompt/0/text")
@@ -100,7 +128,14 @@ fn main() {
                     .as_str()
                     .unwrap()
                     .to_string();
-                json!({"stopReason": prompt(&mut input, &text)})
+                if text == "MODEL" {
+                    update(
+                        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": model}}),
+                    );
+                    json!({"stopReason": "end_turn"})
+                } else {
+                    json!({"stopReason": prompt(&mut input, &text, spent)})
+                }
             }
             _ => continue,
         };

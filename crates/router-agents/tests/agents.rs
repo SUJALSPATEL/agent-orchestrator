@@ -139,6 +139,41 @@ async fn acp_failures_are_explained_and_cancellation_is_prompt() {
 }
 
 #[tokio::test]
+async fn acp_agent_uses_the_configured_model_or_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake_acp();
+    let (ctx, _events) = context();
+    let ask = async |model: Option<&str>| {
+        let task = AgentTask {
+            model: model.map(String::from),
+            ..task(dir.path(), "MODEL", false)
+        };
+        let report = agent.run(&task, &ctx).await;
+        (report.result, report.model)
+    };
+    let used = |m: &str| (Ok(m.to_string()), Some(m.to_string()));
+    assert_eq!(ask(None).await, used("small"));
+    assert_eq!(ask(Some("large")).await, used("large"));
+    let error = ask(Some("huge")).await.0.unwrap_err().to_string();
+    assert!(error.contains("only small, large"), "{error}");
+}
+
+#[tokio::test]
+async fn a_continued_acp_session_is_not_charged_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _events) = context();
+    for (session, cost) in [("s1", Cost::Estimated { usd: 0.5 }), ("s2", Cost::Unknown)] {
+        let task = AgentTask {
+            resume_session: Some(session.into()),
+            ..task(dir.path(), "WRITE a.txt", true)
+        };
+        let report = fake_acp().run(&task, &ctx).await;
+        assert_eq!(report.result.unwrap(), "yes written");
+        assert_eq!(report.cost, cost, "{session}");
+    }
+}
+
+#[tokio::test]
 async fn a_missing_program_is_unavailable() {
     let toml = "[agents.x]\nadapter = \"acp\"\ncommand = \"no-such-program-here\"";
     let agent = AcpAgent::new(&Config::load(&[("t".into(), toml.into())]).unwrap().agents["x"]);
@@ -171,7 +206,8 @@ impl ModelProvider for Script {
             .lock()
             .unwrap()
             .pop_front()
-            .ok_or(ProviderError::Protocol("script ended".into()))
+            .filter(|r| r.text != "INTERRUPTED")
+            .ok_or(ProviderError::Interrupted("cut".into()))
     }
     async fn models(&self) -> Result<Vec<String>, ProviderError> {
         Ok(vec![])
@@ -217,6 +253,7 @@ fn model_agent(replies: Vec<ChatResponse>) -> (ModelAgent, Arc<Script>) {
         pricing: Some(pricing),
         max_turns: 20,
         has_tools: true,
+        context_tokens: 100_000,
     };
     (agent, script)
 }
@@ -295,6 +332,41 @@ async fn read_only_tasks_cannot_write_even_if_the_model_tries() {
         .result
         .unwrap();
     assert!(results(&script)[0].contains("read-only") && !dir.path().join("a").exists());
+}
+
+#[tokio::test]
+async fn model_agent_survives_interruptions_but_not_endless_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let cut = || say("INTERRUPTED");
+    let (agent, _script) = model_agent(vec![
+        cut(),
+        cut(),
+        call("list_files", json!({})),
+        cut(),
+        say("done"),
+    ]);
+    let (context, _events) = context();
+    let report = agent.run(&task(dir.path(), "go", false), &context).await;
+    assert_eq!(report.result.unwrap(), "done");
+    let (agent, _script) = model_agent(vec![cut(), cut(), cut(), say("never reached")]);
+    let report = agent.run(&task(dir.path(), "go", false), &context).await;
+    assert!(matches!(report.result, Err(AgentError::Unavailable(_))));
+}
+
+#[tokio::test]
+async fn model_agent_does_not_pay_for_a_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a"), "text").unwrap();
+    let again = || call("read_file", json!({"path": "a"}));
+    let (agent, script) = model_agent((0..20).map(|_| again()).collect());
+    let (context, _events) = context();
+    let report = agent.run(&task(dir.path(), "go", false), &context).await;
+    let error = report.result.unwrap_err().to_string();
+    assert!(error.contains("repeating"), "{error}");
+    assert_eq!(script.replies.lock().unwrap().len(), 14);
+    let results = results(&script);
+    assert_eq!(results[0], "text");
+    assert!(results[2].contains("Do something else"));
 }
 
 #[tokio::test]

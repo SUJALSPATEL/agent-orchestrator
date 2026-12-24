@@ -115,13 +115,15 @@ fn build(id: &str, agent: &AgentConfig, config: &Config, setup: &Setup) -> Arc<d
                     .map_err(|e| e.to_string()),
                 None => Err("no provider is configured".into()),
             };
-            let max_turns = agent.options.get("max_turns").and_then(Value::as_u64);
+            let number = |name: &str| agent.options.get(name).and_then(Value::as_u64);
+            let max_turns = number("max_turns");
             Arc::new(ModelAgent {
                 provider,
                 pricing: config.pricing.get(&model).copied(),
                 model,
                 max_turns: max_turns.and_then(|n| u32::try_from(n).ok()).unwrap_or(80),
                 has_tools: settings.is_some_and(|s| s.tools),
+                context_tokens: number("context_tokens").unwrap_or(100_000),
             })
         }
     }

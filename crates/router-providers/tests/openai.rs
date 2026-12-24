@@ -3,7 +3,10 @@
 use axum::{
     Router,
     extract::State,
-    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
+    http::{
+        HeaderMap, StatusCode,
+        header::{CONTENT_TYPE, RETRY_AFTER},
+    },
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -18,6 +21,8 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 type Reply = (u16, &'static str, String);
+/// A content type starting with this sets `Retry-After` instead.
+const WAIT: &str = "wait ";
 
 #[derive(Clone, Default)]
 struct Server {
@@ -37,12 +42,11 @@ async fn chat(State(server): State<Server>, headers: HeaderMap, body: String) ->
         .unwrap()
         .pop_front()
         .expect("unexpected request");
-    (
-        StatusCode::from_u16(status).unwrap(),
-        [(CONTENT_TYPE, kind)],
-        text,
-    )
-        .into_response()
+    let header = match kind.strip_prefix(WAIT) {
+        Some(value) => (RETRY_AFTER, value),
+        None => (CONTENT_TYPE, kind),
+    };
+    (StatusCode::from_u16(status).unwrap(), [header], text).into_response()
 }
 
 async fn start(
@@ -204,8 +208,40 @@ async fn an_interrupted_stream_is_an_error_not_a_short_answer() {
     let (_server, client) = start(vec![(200, "text/event-stream", cut)], |_| {}).await;
     assert!(matches!(
         ask(&client, &[]).await.0,
-        Err(ProviderError::Protocol(_))
+        Err(ProviderError::Interrupted(_))
     ));
+}
+
+#[tokio::test]
+async fn waits_as_told_and_does_not_retry_what_cannot_succeed() {
+    let ok = json!({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]});
+    let (server, client) = start(
+        vec![
+            (429, "wait 3600", String::new()),
+            (429, "wait Fri, 31 Dec 2100 23:59:59 GMT", String::new()),
+            (402, "text/plain", "Insufficient Balance".into()),
+            (
+                429,
+                "application/json",
+                r#"{"error":{"message":"pay first","code":"insufficient_quota"}}"#.into(),
+            ),
+            // A date in the past means now.
+            (429, "wait Wed, 21 Oct 2015 07:28:00 GMT", String::new()),
+            (200, "application/json", ok.to_string()),
+        ],
+        |c| c.streaming = false,
+    )
+    .await;
+    let next = async || ask(&client, &[]).await.0;
+    assert!(matches!(
+        next().await,
+        Err(ProviderError::RateLimited(3600))
+    ));
+    assert!(matches!(next().await, Err(ProviderError::RateLimited(_))));
+    assert!(matches!(next().await, Err(ProviderError::Quota(_))));
+    assert!(matches!(next().await, Err(ProviderError::Quota(m)) if m == "pay first"));
+    assert_eq!(server.seen.lock().unwrap().len(), 4);
+    assert_eq!(next().await.unwrap().text, "ok");
 }
 
 #[tokio::test]

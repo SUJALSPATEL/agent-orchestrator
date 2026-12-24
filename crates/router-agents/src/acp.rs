@@ -85,28 +85,34 @@ impl AcpAgent {
         let cwd = plain_path(&task.cwd);
         let can_load = agent.pointer("/agentCapabilities/loadSession") == Some(&Value::Bool(true));
         let mut session = None;
+        let mut settings = Value::Null;
+        // The agent states the cost of a session as a whole. What a continued
+        // one cost before is not to be counted again.
+        let mut before = Some(0.0);
         if let Some(id) = task.resume_session.as_ref().filter(|_| can_load) {
             // Loading replays the old conversation, which is not news.
             let params = json!({"sessionId": id, "cwd": cwd, "mcpServers": []});
-            if peer
-                .call_within(HANDSHAKE, "session/load", params)
-                .await
-                .is_ok()
-            {
+            let mut replay = Replay(None);
+            let load = peer.call_within_and(HANDSHAKE, "session/load", params, &mut replay);
+            if let Ok(mut reply) = load.await {
+                before = replay.0;
                 session = Some(id.clone());
+                settings = reply["configOptions"].take();
             }
         }
         let session = match session {
             Some(session) => session,
             None => {
                 let params = json!({"cwd": cwd, "mcpServers": []});
-                let reply = peer.call_within(HANDSHAKE, "session/new", params).await?;
+                let mut reply = peer.call_within(HANDSHAKE, "session/new", params).await?;
+                settings = reply["configOptions"].take();
                 let id = reply["sessionId"].as_str();
                 id.ok_or_else(|| AgentError::Protocol("no session id".into()))?
                     .to_string()
             }
         };
         report.session_id = Some(session.clone());
+        report.model = choose_model(peer, &session, &settings, task.model.as_deref()).await?;
 
         let mut turn = Turn {
             task,
@@ -128,7 +134,8 @@ impl AcpAgent {
                 on_cancel,
             )
             .await;
-        if let Some(usd) = turn.cost {
+        if let Some((total, before)) = turn.cost.zip(before) {
+            let usd = (total - before).max(0.0);
             report.cost = Cost::Estimated { usd };
         }
         match reply?["stopReason"].as_str() {
@@ -194,6 +201,49 @@ impl CodingAgent for AcpAgent {
     }
 }
 
+/// Switches the session to the wanted model and returns the one in use, if the
+/// agent says. Working with another model than asked for would falsify both
+/// the expected quality and the cost, so that is an error.
+async fn choose_model(
+    peer: &mut Peer,
+    session: &str,
+    settings: &Value,
+    wanted: Option<&str>,
+) -> Result<Option<String>, AgentError> {
+    let setting = settings
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["type"] == "select" && (s["category"] == "model" || s["id"] == "model"));
+    let current = setting.and_then(|s| s["currentValue"].as_str());
+    let Some(wanted) = wanted.filter(|w| current != Some(*w)) else {
+        return Ok(current.map(String::from));
+    };
+    let Some(setting) = setting else {
+        return Err(AgentError::Failed(format!(
+            "it does not let {wanted} be chosen over ACP; remove `model`, or select it in `args`"
+        )));
+    };
+    let mut offered = Vec::new();
+    for entry in setting["options"].as_array().into_iter().flatten() {
+        // Options may come in groups.
+        match entry["options"].as_array() {
+            Some(group) => offered.extend(group.iter().filter_map(|o| o["value"].as_str())),
+            None => offered.extend(entry["value"].as_str()),
+        }
+    }
+    if !offered.contains(&wanted) {
+        return Err(AgentError::Failed(format!(
+            "it does not offer the model {wanted}, only {}",
+            offered.join(", ")
+        )));
+    }
+    let params = json!({"sessionId": session, "configId": setting["id"], "value": wanted});
+    peer.call_within(HANDSHAKE, "session/set_config_option", params)
+        .await?;
+    Ok(Some(wanted.into()))
+}
+
 /// Completes some time after cancellation was requested.
 pub(crate) async fn after(context: &AgentContext, grace: Duration) {
     context.cancel.cancelled().await;
@@ -204,6 +254,27 @@ pub(crate) async fn after(context: &AgentContext, grace: Duration) {
 pub(crate) fn plain_path(path: &Path) -> String {
     let text = path.to_string_lossy();
     text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+}
+
+/// What a session has cost so far, from a `usage_update`.
+fn session_cost(update: &Value) -> Option<f64> {
+    let cost = &update["cost"];
+    (update["sessionUpdate"] == "usage_update" && cost["currency"] == "USD")
+        .then_some(cost["amount"].as_f64())
+        .flatten()
+}
+
+/// Listens to the replay of an old conversation, only for its cost.
+struct Replay(Option<f64>);
+
+#[async_trait]
+impl Handler for Replay {
+    fn notification(&mut self, _: &str, params: Value) {
+        self.0 = session_cost(&params["update"]).or(self.0);
+    }
+    async fn request(&mut self, method: &str, _: Value) -> Result<Value, RpcError> {
+        Err(RpcError::unknown_method(method))
+    }
 }
 
 struct Turn<'a> {
@@ -268,12 +339,7 @@ impl Turn<'_> {
                     self.context.emit(event);
                 }
             }
-            Some("usage_update")
-                if update.pointer("/cost/currency").and_then(Value::as_str) == Some("USD") =>
-            {
-                self.cost = update.pointer("/cost/amount").and_then(Value::as_f64);
-            }
-            _ => {}
+            _ => self.cost = session_cost(update).or(self.cost),
         }
     }
 

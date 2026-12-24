@@ -64,6 +64,8 @@ pub struct ChatResponse {
     pub tool_calls: Vec<ToolCall>,
     /// The reply was cut off by a length limit.
     pub truncated: bool,
+    /// The provider's content filter stopped the reply.
+    pub filtered: bool,
     pub usage: Usage,
     /// Charge stated by the provider for this request, if it states one.
     pub reported_cost_usd: Option<f64>,
@@ -77,6 +79,13 @@ pub enum ProviderError {
     Unauthorized(u16),
     #[error("the provider returned HTTP {status}: {message}")]
     Http { status: u16, message: String },
+    #[error("the account's credit or quota is used up: {0}")]
+    Quota(String),
+    #[error("the provider asks to wait {0} seconds before the next request")]
+    RateLimited(u64),
+    /// Part of a reply arrived, or nothing in time. It may have been charged.
+    #[error("the reply was interrupted: {0}")]
+    Interrupted(String),
     #[error("could not reach the provider: {0}")]
     Network(String),
     #[error("the provider's reply could not be understood: {0}")]

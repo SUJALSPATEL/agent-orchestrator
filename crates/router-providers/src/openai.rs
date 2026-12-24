@@ -13,6 +13,8 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const ATTEMPTS: u32 = 4;
+/// Longer waits are for the caller to decide about; another agent may be free.
+const MAX_WAIT: Duration = Duration::from_secs(60);
 /// Upper bound on one buffered reply, against a misbehaving server.
 const MAX_REPLY: usize = 32 * 1024 * 1024;
 
@@ -85,23 +87,38 @@ impl OpenAiCompatible {
                     let wait = response
                         .headers()
                         .get(RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok()?.parse().ok())
-                        .map(|secs: u64| Duration::from_secs(secs.min(60)));
+                        .and_then(|v| retry_after(v.to_str().ok()?));
                     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                         return Err(ProviderError::Unauthorized(status.as_u16()));
                     }
-                    let message = error_message(&response.text().await.unwrap_or_default());
+                    let body = response.text().await.unwrap_or_default();
+                    let message = error_message(&body);
+                    if status == StatusCode::PAYMENT_REQUIRED || body.contains("insufficient_quota")
+                    {
+                        return Err(ProviderError::Quota(message));
+                    }
                     let error = ProviderError::Http {
                         status: status.as_u16(),
                         message,
                     };
-                    if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
+                    let temporary = matches!(
+                        status,
+                        StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+                    );
+                    if !temporary && !status.is_server_error() {
                         return Err(error);
+                    }
+                    // Asking earlier than told would only prolong the wait.
+                    if let Some(wait) = wait.filter(|w| *w > MAX_WAIT) {
+                        return Err(ProviderError::RateLimited(wait.as_secs()));
                     }
                     (error, wait)
                 }
-                Err(e) if e.is_connect() || e.is_timeout() => {
-                    (ProviderError::Network(describe(&e)), None)
+                Err(e) if e.is_connect() => (ProviderError::Network(describe(&e)), None),
+                // The request arrived and may be charged, and each further
+                // attempt can take as long again.
+                Err(e) if e.is_timeout() => {
+                    return Err(ProviderError::Interrupted(describe(&e)));
                 }
                 Err(e) => return Err(ProviderError::Network(describe(&e))),
             };
@@ -226,14 +243,31 @@ fn encode_message(message: &Message) -> Value {
     }
 }
 
+/// Seconds, or a date.
+fn retry_after(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse() {
+        return Some(Duration::from_secs(secs));
+    }
+    let until = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    let wait = until.signed_duration_since(chrono::Utc::now());
+    Some(wait.to_std().unwrap_or_default())
+}
+
 async fn read_whole(
     response: Response,
     on_text: &OnText<'_>,
 ) -> Result<ChatResponse, ProviderError> {
-    let value: Value = response
-        .json()
+    let body = response
+        .bytes()
         .await
-        .map_err(|e| ProviderError::Protocol(describe(&e)))?;
+        .map_err(|e| ProviderError::Interrupted(describe(&e)))?;
+    let value: Value =
+        serde_json::from_slice(&body).map_err(|e| ProviderError::Protocol(e.to_string()))?;
+    if value.get("error").is_some_and(|e| !e.is_null()) {
+        let text = String::from_utf8_lossy(&body);
+        return Err(ProviderError::Protocol(error_message(&text)));
+    }
     let mut reply = Partial::default();
     reply.usage(&value);
     let choice = value
@@ -253,7 +287,7 @@ async fn read_stream(
     let mut reply = Partial::default();
     let mut received = 0;
     'read: while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| ProviderError::Network(describe(&e)))?;
+        let chunk = chunk.map_err(|e| ProviderError::Interrupted(describe(&e)))?;
         received += chunk.len();
         if received > MAX_REPLY {
             return Err(ProviderError::Protocol("reply is too large".into()));
@@ -273,7 +307,7 @@ async fn read_stream(
             let value: Value =
                 serde_json::from_str(data).map_err(|e| ProviderError::Protocol(e.to_string()))?;
             if value.get("error").is_some_and(|e| !e.is_null()) {
-                return Err(ProviderError::Protocol(error_message(data)));
+                return Err(ProviderError::Interrupted(error_message(data)));
             }
             reply.usage(&value);
             if let Some(choice) = value.pointer("/choices/0") {
@@ -345,6 +379,7 @@ impl Partial {
         if let Some(reason) = choice["finish_reason"].as_str() {
             self.done = true;
             self.reply.truncated = reason == "length";
+            self.reply.filtered = reason == "content_filter";
         }
     }
 
@@ -366,9 +401,7 @@ impl Partial {
     fn complete(mut self) -> Result<ChatResponse, ProviderError> {
         if !self.done {
             // Acting on half a tool call could write half a file.
-            return Err(ProviderError::Protocol(
-                "the reply ended before it was finished".into(),
-            ));
+            return Err(ProviderError::Interrupted("it ended too early".into()));
         }
         self.calls.sort_by_key(|(index, _)| *index);
         for (index, mut call) in self.calls {
