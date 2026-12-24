@@ -6,7 +6,8 @@ your user. Use a virtual machine or container for repositories or agents you do 
 ## What is protected
 
 - **Your branch.** Agents work in a worktree outside your repository. Integration needs your
-  approval, applies only to the exact content that was checked, and refuses to overwrite
+  approval, applies only to the exact content that was checked (combined with newer commits
+  of your branch, if there are any), and refuses to overwrite
   uncommitted changes. The program never pushes.
 - **Reads and writes** through file tools are limited to the worktree, including through
   links. Files named like credentials (`.env`, `*.pem`, `id_rsa` and similar) and changes to

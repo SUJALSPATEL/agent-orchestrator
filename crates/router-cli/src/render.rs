@@ -1,6 +1,10 @@
 //! Text output.
 
-use router_core::{Cost, EventKind, RunState, Usage, handoff::Review};
+use router_core::{
+    Cost, EventKind, RunState, Usage,
+    handoff::Review,
+    verification::{Stage, Status as VerificationStatus, Verification},
+};
 use router_engine::doctor::{Check, Status};
 use router_store::{CostRow, RunView, Stats};
 use std::io::IsTerminal;
@@ -149,13 +153,22 @@ pub fn event(kind: &EventKind) -> Option<String> {
                 paint(Tone::Dim, &format!("({}{})", cost(*c), usage(u)))
             )
         }
-        EventKind::TestStarted { command } => format!("    running `{}`", clean(command)),
+        EventKind::TestStarted { stage, command } => {
+            format!("    running `{}`{}", clean(command), on(*stage))
+        }
+        EventKind::Verified {
+            status, summary, ..
+        } => {
+            let line = format!("{}: {}", status.as_str().replace('_', " "), clean(summary));
+            format!("    {}", paint(status_tone(*status), &line))
+        }
         EventKind::TestFinished {
             command,
             passed,
             exit_code,
             timed_out,
             duration_ms,
+            ..
         } => {
             let outcome = match (passed, timed_out, exit_code) {
                 (true, ..) => paint(Tone::Good, "passed"),
@@ -209,6 +222,46 @@ pub fn event(kind: &EventKind) -> Option<String> {
         | EventKind::AgentThought { .. }
         | EventKind::Permission { .. } => return None,
     })
+}
+
+fn on(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Baseline => " before any change",
+        Stage::Change => "",
+        Stage::Rerun => " once more",
+        Stage::Original => " with the original tests",
+        Stage::Combined => " together with newer commits",
+        Stage::Target => " on the target branch alone",
+    }
+}
+
+fn status_tone(status: VerificationStatus) -> Tone {
+    match status.verdict() {
+        Some(true) => Tone::Good,
+        Some(false) => Tone::Bad,
+        None => Tone::Warn,
+    }
+}
+
+pub fn verification(v: &Verification) -> String {
+    use VerificationStatus as S;
+    let result = match v.status {
+        S::Passed => "passed",
+        S::Fixed => "passed, including some that failed before",
+        S::PreExistingFailures => "fail as they did before the change",
+        S::Failed => "failed",
+        S::Regression => "failed, a regression",
+        S::Flaky => "are unreliable",
+        S::Inconclusive => "are inconclusive",
+        S::Compromised => "are compromised",
+        S::Unverified => "were not run",
+    };
+    let text = clean(&v.describe());
+    let rest = text.split_once('\n').map_or("", |(_, rest)| rest);
+    let first = format!("Checks {result}: {}.", clean(&v.summary));
+    format!("{}\n{rest}", paint(status_tone(v.status), &first))
+        .trim_end()
+        .to_string()
 }
 
 pub fn run_line(view: &RunView) -> String {

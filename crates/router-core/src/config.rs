@@ -67,6 +67,9 @@ pub struct Verify {
     /// no installed dependencies.
     pub setup: Vec<Vec<String>>,
     pub autodetect: bool,
+    /// Also run the checks before the first agent starts, to tell failures the
+    /// project already had from those a change causes.
+    pub baseline: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

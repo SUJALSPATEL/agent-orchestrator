@@ -7,9 +7,12 @@ use router_core::{
     config::ConfigError,
     run::{RepairCause, RunRequest},
 };
-use router_store::{Lease, Store, StoreError};
+use router_store::{DecisionRecord, Lease, Store, StoreError};
 use router_workspace::{GitError, Repo, git::ChangedFile};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -33,6 +36,8 @@ pub enum EngineError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Choice {
     Approve,
+    /// Approves although the checks leave open whether the change is right.
+    ApproveDespiteConcerns,
     /// Ends the run without integrating anything.
     Reject {
         comment: Option<String>,
@@ -196,15 +201,21 @@ impl Engine {
             _ if run.state.is_stopped() || run.state == AwaitingHandoff => "stopped",
             state => return Err(EngineError::Invalid(cannot("decided on", state))),
         };
+        let accepting = choice == Choice::ApproveDespiteConcerns;
         let (next, comment) = match (gate, choice) {
             (_, Choice::Reject { comment }) => (Rejected, comment),
-            ("plan", Choice::Approve) => (Implementing, None),
+            ("plan", Choice::Approve | Choice::ApproveDespiteConcerns) => (Implementing, None),
             ("plan", Choice::RequestChanges { comment }) => {
                 run.plan_feedback = Some(comment.clone());
                 (Planning, Some(comment))
             }
-            ("final", Choice::Approve) => {
+            ("final", Choice::Approve | Choice::ApproveDespiteConcerns) => {
                 self.check_unchanged(run).await?;
+                if !accepting && let Some(concerns) = run.open_concerns() {
+                    return Err(EngineError::Invalid(format!(
+                        "the checks do not settle whether this change is right, so approving it has to accept that explicitly\n{concerns}"
+                    )));
+                }
                 (Integrating, None)
             }
             ("final", Choice::RequestChanges { comment }) => {
@@ -223,9 +234,19 @@ impl Engine {
         };
         let approved = matches!(next, Implementing | Integrating);
         self.store.transition(lease, run, next, None).await?;
-        self.store
-            .save_decision(run.id, gate, approved, comment.as_deref())
-            .await?;
+        let covers = next == Integrating;
+        let base = run.workspace.as_ref().map(|w| w.base_commit.clone());
+        let target = run.combined.as_ref().map(|c| c.target_commit.clone());
+        let decision = DecisionRecord {
+            gate: gate.into(),
+            approved,
+            comment: comment.clone(),
+            at: chrono::Utc::now(),
+            source_tree: run.verified_tree.clone().filter(|_| covers),
+            target_commit: target.or(base).filter(|_| covers),
+            accepted: run.open_concerns().filter(|_| covers),
+        };
+        self.store.save_decision(run.id, &decision).await?;
         let event = EventKind::Decision {
             gate: gate.into(),
             approved,
@@ -304,6 +325,7 @@ impl Engine {
                 return Err(EngineError::Invalid(format!("{} is not managed by router", info.worktree.display())));
             }
             let existed = info.worktree.exists();
+            remove_check_worktree(&run.request.repo, &info.worktree).await;
             Repo::at(&run.request.repo).remove_worktree(&info.worktree, &info.branch).await?;
             Ok(existed)
         }
@@ -347,6 +369,20 @@ pub(crate) fn worktree(run: &RunRecord) -> Result<Repo, EngineError> {
             info.worktree.display()
         ))),
         None => Err(EngineError::Invalid("the run has no worktree yet".into())),
+    }
+}
+
+/// Where the checks of a run take place: beside the agents' worktree.
+pub(crate) fn check_worktree(worktree: &Path) -> PathBuf {
+    let name = worktree.file_name().unwrap_or_default().to_string_lossy();
+    worktree.with_file_name(format!("{name}-check"))
+}
+
+/// Failing to clean up is no reason to fail the run; cleaning tries again.
+pub(crate) async fn remove_check_worktree(repo: &Path, worktree: &Path) {
+    let path = check_worktree(worktree);
+    if let Err(error) = Repo::at(repo).remove_checkout(&path).await {
+        tracing::warn!(path = %path.display(), %error, "could not remove a checking worktree");
     }
 }
 

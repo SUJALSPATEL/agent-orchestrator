@@ -60,7 +60,17 @@ pub async fn execute(cli: Cli) -> Outcome {
             );
             Ok(ExitCode::SUCCESS)
         }
-        Command::Approve { run } => s.decide(&run, Choice::Approve).await,
+        Command::Approve {
+            run,
+            accept_concerns,
+        } => {
+            let choice = if accept_concerns {
+                Choice::ApproveDespiteConcerns
+            } else {
+                Choice::Approve
+            };
+            s.decide(&run, choice).await
+        }
         Command::Reject { run, comment } => s.decide(&run, Choice::Reject { comment }).await,
         Command::Revise { run, comment } => {
             s.decide(&run, Choice::RequestChanges { comment }).await
@@ -191,6 +201,14 @@ impl Session {
                 "Integrate this change? [d]iff, [a]pprove, [c]hange, [r]eject, [l]ater: "
             };
             match setup::ask(question)?.to_ascii_lowercase().as_str() {
+                "a" | "approve" if !planning && run.open_concerns().is_some() => {
+                    let answer = setup::ask(
+                        "The checks leave open whether this change is right. Type \"accept\" to integrate it anyway: ",
+                    )?;
+                    if answer.eq_ignore_ascii_case("accept") {
+                        return Ok(Some(Choice::ApproveDespiteConcerns));
+                    }
+                }
                 "a" | "approve" => return Ok(Some(Choice::Approve)),
                 "r" | "reject" => return Ok(Some(Choice::Reject { comment: None })),
                 "l" | "later" | "" => return Ok(None),
@@ -216,11 +234,18 @@ impl Session {
         {
             parts.push(render::clean(&plan.to_markdown()));
         } else {
-            parts.push(match run.verified {
-                Some(true) => render::paint(render::Tone::Good, "Checks passed."),
-                Some(false) => render::paint(render::Tone::Bad, "Checks failed."),
-                None => render::paint(render::Tone::Warn, "Unverified: no checks were run."),
+            parts.push(match (&run.verification, run.verified) {
+                (Some(v), _) => render::verification(v),
+                (None, Some(true)) => render::paint(render::Tone::Good, "Checks passed."),
+                (None, Some(false)) => render::paint(render::Tone::Bad, "Checks failed."),
+                _ => render::paint(render::Tone::Warn, "Unverified: no checks were run."),
             });
+            if let Some(combined) = &run.combined {
+                parts.push(format!(
+                    "Together with newer commits of the target branch:\n{}",
+                    render::verification(&combined.verification)
+                ));
+            }
             parts.extend(run.review.as_ref().map(render::review));
         }
         parts.join("\n")
@@ -240,8 +265,15 @@ impl Session {
                 },
                 RunState::AwaitingPlanApproval | RunState::AwaitingFinalApproval => {
                     println!("{}\n", self.summary(run));
+                    let accept = if run.state == RunState::AwaitingFinalApproval
+                        && run.open_concerns().is_some()
+                    {
+                        " --accept-concerns"
+                    } else {
+                        ""
+                    };
                     println!(
-                        "Waiting for you: router diff {id}, router approve {id}, router revise {id} -m \"...\", router reject {id}"
+                        "Waiting for you: router diff {id}, router approve {id}{accept}, router revise {id} -m \"...\", router reject {id}"
                     );
                 }
                 RunState::AwaitingHandoff => {
@@ -351,12 +383,22 @@ impl Session {
             for t in &tests {
                 let word = if t.passed { "passed" } else { "failed" };
                 println!(
-                    "  #{} `{}` {word} in {}",
+                    "  #{} {:<8} `{}` {word} in {}",
                     t.attempt,
+                    t.stage,
                     render::clean(&t.command),
                     render::duration(t.duration_ms)
                 );
             }
+        }
+        for v in [
+            run.verification.as_ref(),
+            run.combined.as_ref().map(|c| &c.verification),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            println!("\n{}", render::verification(v));
         }
         if let Some(review) = &run.review {
             println!("\n{}", render::review(review));

@@ -230,7 +230,9 @@ impl Brief<'_> {
              copy of the repository.",
             "Follow the repository's conventions and add or update tests for changed behaviour. Do not \
              commit, push or switch branches. Your changes will be tested and reviewed independently, so \
-             report honestly anything you could not finish. End with a short summary of what you changed.",
+             report honestly anything you could not finish. The original tests and test configuration are run \
+             against your change as well: if the task requires removing or loosening an existing test, say \
+             which and why. End with a short summary of what you changed.",
         )
     }
 
@@ -248,7 +250,8 @@ impl Brief<'_> {
                  the repository containing the work so far."
             ),
             "Fix the root cause. Do not delete, skip or weaken a test to make it pass unless the test itself \
-             is wrong, and say so if it is. Do not commit, push or switch branches. End with a short \
+             is wrong, and say so if it is. Tests listed as failing before the change are not your doing: fix \
+             them only if the task asks for it. Do not commit, push or switch branches. End with a short \
              explanation of the cause and the fix.",
         )
     }
@@ -258,7 +261,8 @@ impl Brief<'_> {
             "Independently review the change below. You did not write it; do not assume that it works. \
              Do not modify anything.",
             "Concentrate on correctness, regressions, security, missing tests and architectural fit. Read \
-             surrounding code before reporting a problem. Judge every acceptance criterion. Use \"blocking\" \
+             surrounding code before reporting a problem. The check results name any edited tests or test \
+             configuration: decide whether the task justifies them. Judge every acceptance criterion. Use \"blocking\" \
              only for defects that must be fixed before merging.\n\
              End your reply with one JSON object and nothing after it:\n\
              {\"verdict\": \"approve\" | \"request_changes\", \"summary\": \"...\", \"findings\": \

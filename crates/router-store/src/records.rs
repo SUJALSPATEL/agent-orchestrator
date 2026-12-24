@@ -2,7 +2,12 @@
 
 use crate::{Result, Store, StoreError, from_millis, millis, parse_uuid};
 use chrono::{DateTime, Utc};
-use router_core::{Cost, Role, Usage, handoff::Review};
+use router_core::{
+    Cost, Role, Usage,
+    handoff::Review,
+    testing::TestOutput,
+    verification::{Outcome, Stage},
+};
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, sqlite::SqliteRow};
 use uuid::Uuid;
@@ -64,8 +69,12 @@ pub struct StepRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestRecord {
-    /// Which pass through the test phase this belongs to, from 1.
+    /// Which pass through the test phase this belongs to, from 1. Checks made
+    /// before the change have 0.
     pub attempt: u32,
+    pub stage: Stage,
+    /// Git tree the check ran on.
+    pub tree: String,
     pub command: String,
     pub passed: bool,
     pub exit_code: Option<i32>,
@@ -73,6 +82,25 @@ pub struct TestRecord {
     pub duration_ms: u64,
     pub stdout: String,
     pub stderr: String,
+    /// The tests recognised in the output. Too long for most readers, who are
+    /// served better by the comparison made from it.
+    #[serde(skip)]
+    pub tests: TestOutput,
+    #[serde(skip)]
+    pub signature: String,
+}
+
+impl TestRecord {
+    pub fn outcome(&self) -> Outcome {
+        Outcome {
+            command: self.command.clone(),
+            passed: self.passed,
+            exit_code: self.exit_code,
+            timed_out: self.timed_out,
+            tests: self.tests.clone(),
+            signature: self.signature.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +109,11 @@ pub struct DecisionRecord {
     pub approved: bool,
     pub comment: Option<String>,
     pub at: DateTime<Utc>,
+    /// The content that was approved, and the commit it was approved to follow.
+    pub source_tree: Option<String>,
+    pub target_commit: Option<String>,
+    /// Open concerns that the person knowingly accepted.
+    pub accepted: Option<String>,
 }
 
 fn signed(n: Option<u64>) -> Option<i64> {
@@ -148,8 +181,8 @@ impl Store {
     pub async fn save_test(&self, run_id: Uuid, test: &TestRecord) -> Result<()> {
         sqlx::query(
             "INSERT INTO test_results (run_id, attempt, command, passed, exit_code, timed_out,
-                duration_ms, stdout, stderr, at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                duration_ms, stdout, stderr, at, stage, tree, tests, signature)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(run_id.to_string())
         .bind(test.attempt)
@@ -161,6 +194,10 @@ impl Store {
         .bind(self.redactor.redact(&test.stdout))
         .bind(self.redactor.redact(&test.stderr))
         .bind(millis(Utc::now()))
+        .bind(test.stage.as_str())
+        .bind(&test.tree)
+        .bind(self.encode(&test.tests)?)
+        .bind(self.redactor.redact(&test.signature))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -182,6 +219,13 @@ impl Store {
                     duration_ms: unsigned(row.try_get("duration_ms")?).unwrap_or(0),
                     stdout: row.try_get("stdout")?,
                     stderr: row.try_get("stderr")?,
+                    stage: row
+                        .try_get::<String, _>("stage")?
+                        .parse()
+                        .map_err(StoreError::Invalid)?,
+                    tree: row.try_get("tree")?,
+                    tests: serde_json::from_str(&row.try_get::<String, _>("tests")?)?,
+                    signature: row.try_get("signature")?,
                 })
             })
             .collect()
@@ -201,21 +245,20 @@ impl Store {
         Ok(())
     }
 
-    pub async fn save_decision(
-        &self,
-        run_id: Uuid,
-        gate: &str,
-        approved: bool,
-        comment: Option<&str>,
-    ) -> Result<()> {
+    pub async fn save_decision(&self, run_id: Uuid, decision: &DecisionRecord) -> Result<()> {
+        let redact = |text: &Option<String>| text.as_ref().map(|t| self.redactor.redact(t));
         sqlx::query(
-            "INSERT INTO decisions (run_id, gate, approved, comment, at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO decisions (run_id, gate, approved, comment, at, source_tree, target_commit, accepted)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(run_id.to_string())
-        .bind(gate)
-        .bind(approved)
-        .bind(comment.map(|c| self.redactor.redact(c)))
-        .bind(millis(Utc::now()))
+        .bind(&decision.gate)
+        .bind(decision.approved)
+        .bind(redact(&decision.comment))
+        .bind(millis(decision.at))
+        .bind(&decision.source_tree)
+        .bind(&decision.target_commit)
+        .bind(redact(&decision.accepted))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -233,6 +276,9 @@ impl Store {
                     approved: row.try_get("approved")?,
                     comment: row.try_get("comment")?,
                     at: from_millis(row.try_get("at")?),
+                    source_tree: row.try_get("source_tree")?,
+                    target_commit: row.try_get("target_commit")?,
+                    accepted: row.try_get("accepted")?,
                 })
             })
             .collect()

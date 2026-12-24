@@ -76,7 +76,7 @@ impl Store {
             by_run: self.costs("run_id").await?,
             agents,
             first_attempt_failure_rate: self
-                .rate("SELECT avg(failed) FROM (SELECT max(NOT passed) AS failed FROM test_results WHERE attempt = 1 GROUP BY run_id)")
+                .rate("SELECT avg(failed) FROM (SELECT max(NOT passed) AS failed FROM test_results WHERE attempt = 1 AND stage = 'change' GROUP BY run_id)")
                 .await?,
             review_defect_rate: self.rate("SELECT avg(verdict = 'request_changes') FROM reviews").await?,
             acceptance_rate: self.rate("SELECT avg(approved) FROM decisions WHERE gate = 'final'").await?,

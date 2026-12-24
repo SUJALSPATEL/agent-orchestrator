@@ -64,7 +64,7 @@ impl Driver<'_> {
                 self.run.authors.push(agent.clone());
                 self.save().await?;
             }
-            let report = self.supervise(role, &agent, model, &prompt, budget).await?;
+            let report = Box::pin(self.supervise(role, &agent, model, &prompt, budget)).await?;
             match report.result {
                 Ok(text) => {
                     return Ok(Done {
@@ -242,7 +242,10 @@ impl Driver<'_> {
         let (sender, mut events) = unbounded_channel();
         let cancel = self.cancel.child_token();
         let mut policy = engine.config.permissions.clone();
-        policy.allow_checks(&verify::checks(tree.root(), &engine.config.verify).commands);
+        match &self.run.test_plan {
+            Some(plan) if !plan.commands.is_empty() => policy.allow_checks(&plan.commands),
+            _ => policy.allow_checks(&verify::checks(tree.root(), &engine.config.verify).commands),
+        }
         let context = AgentContext {
             events: sender,
             cancel: cancel.clone(),

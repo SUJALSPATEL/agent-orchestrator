@@ -3,16 +3,17 @@
 //! Each phase does its work, stores the results and then changes state in the
 //! same write, so that after a crash the interrupted phase simply runs again.
 
-use crate::engine::{Engine, EngineError, Execution, answer_role, worktree};
+use crate::engine::{Engine, EngineError, Execution, answer_role, remove_check_worktree, worktree};
 use router_agents::Probe;
 use router_core::{
-    EventKind, Role, RunRecord, RunState,
+    EventKind, Role, RunRecord, RunState, TaskKind,
     classify::classify,
     config::Profile,
     handoff::{Brief, Plan, Review, Verdict},
     run::{RepairCause, WorkspaceInfo},
+    verification::{ConcernKind, Stage, Status},
 };
-use router_store::{Heartbeat, LEASE_EXPIRY, Lease, StoreError, TestRecord};
+use router_store::{Heartbeat, LEASE_EXPIRY, Lease, StoreError};
 use router_workspace::{GitError, Repo, process::End, verify};
 use std::{
     collections::BTreeMap,
@@ -48,6 +49,8 @@ pub(crate) struct Driver<'a> {
     pub cancel: CancellationToken,
     /// Agent availability, checked once per session.
     pub probes: BTreeMap<String, Probe>,
+    /// Dependencies installed in the checking worktree by this session.
+    pub installed: Option<String>,
 }
 
 impl<'a> Driver<'a> {
@@ -59,6 +62,7 @@ impl<'a> Driver<'a> {
             lease,
             cancel,
             probes: BTreeMap::new(),
+            installed: None,
         }
     }
 
@@ -74,6 +78,11 @@ impl<'a> Driver<'a> {
             lost.clone(),
         ));
         let result = self.advance(&lost).await;
+        if self.run.state.is_terminal()
+            && let Some(info) = &self.run.workspace
+        {
+            remove_check_worktree(&self.run.request.repo, &info.worktree).await;
+        }
         heartbeat.abort();
         self.engine.store.release(&self.lease).await?;
         result.map(|()| self.run)
@@ -105,18 +114,19 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
+    /// Phases are boxed: together their futures would overflow small stacks.
     async fn phase(&mut self) -> Phase {
         match self.run.state {
             RunState::Created => Ok(self.go(RunState::Discovering, None).await?),
-            RunState::Discovering => self.discover().await,
-            RunState::Exploring => self.explore().await,
-            RunState::Planning => self.plan().await,
-            RunState::Implementing => self.implement().await,
-            RunState::Testing => self.test().await,
-            RunState::Repairing => self.repair().await,
-            RunState::Reviewing => self.review().await,
-            RunState::Answering => self.answer().await,
-            RunState::Integrating => self.integrate().await,
+            RunState::Discovering => Box::pin(self.discover()).await,
+            RunState::Exploring => Box::pin(self.explore()).await,
+            RunState::Planning => Box::pin(self.plan()).await,
+            RunState::Implementing => Box::pin(self.implement()).await,
+            RunState::Testing => Box::pin(self.test()).await,
+            RunState::Repairing => Box::pin(self.repair()).await,
+            RunState::Reviewing => Box::pin(self.review()).await,
+            RunState::Answering => Box::pin(self.answer()).await,
+            RunState::Integrating => Box::pin(self.integrate()).await,
             // Not active, so the loop has already ended.
             _ => Ok(()),
         }
@@ -160,7 +170,7 @@ impl<'a> Driver<'a> {
             .unwrap_or_else(|| classify(&self.run.request.task))
     }
 
-    fn base(&self) -> String {
+    pub fn base(&self) -> String {
         self.run
             .workspace
             .as_ref()
@@ -183,14 +193,34 @@ impl<'a> Driver<'a> {
         let latest: Vec<_> = tests
             .iter()
             .filter(|t| t.attempt == self.run.test_attempt)
+            .filter(|t| match t.stage {
+                Stage::Change => true,
+                Stage::Original => !t.passed,
+                Stage::Combined => !t.passed && self.run.combined.is_some(),
+                _ => false,
+            })
             .collect();
         if latest.is_empty() {
             return Ok(
                 "No checks were run: none are configured or detected for this project.".into(),
             );
         }
-        let report = latest.iter().map(|t| {
-            if t.passed {
+        let versions = [
+            self.run.verification.as_ref(),
+            self.run.combined.as_ref().map(|c| &c.verification),
+        ];
+        let mut report: Vec<_> = versions
+            .into_iter()
+            .flatten()
+            .map(|v| {
+                format!(
+                    "Compared with the code before the change - {}",
+                    v.describe()
+                )
+            })
+            .collect();
+        report.extend(latest.iter().map(|t| {
+            let summary = if t.passed {
                 format!("`{}` passed.", t.command)
             } else {
                 let end = if t.timed_out {
@@ -199,9 +229,16 @@ impl<'a> Driver<'a> {
                     End::Exited
                 };
                 verify::failure_summary(&t.command, &t.stdout, &t.stderr, t.exit_code, end)
+            };
+            match t.stage {
+                Stage::Original => {
+                    format!("With the original tests and test configuration: {summary}")
+                }
+                Stage::Combined => format!("Merged with newer commits: {summary}"),
+                _ => summary,
             }
-        });
-        Ok(report.collect::<Vec<_>>().join("\n\n"))
+        }));
+        Ok(report.join("\n\n"))
     }
 
     // ---- phases --------------------------------------------------------
@@ -242,6 +279,11 @@ impl<'a> Driver<'a> {
         }
 
         let (profile, assessment) = (self.profile()?, self.assessment());
+        if !self.run.request.is_answer_only() {
+            // Before any agent, which also means before spending anything on a
+            // run whose result could not be checked.
+            Box::pin(self.ensure_plan()).await?;
+        }
         let next = match self.run.request.role {
             Some(role) if !role.writes() => RunState::Answering,
             Some(_) => RunState::Implementing,
@@ -304,6 +346,11 @@ impl<'a> Driver<'a> {
     async fn repair(&mut self) -> Phase {
         let cause = self.run.repair.clone().unwrap_or(RepairCause::Tests);
         let tree = worktree(&self.run)?;
+        let news = if matches!(cause, RepairCause::Human { .. }) {
+            Box::pin(self.catch_up(&tree)).await?
+        } else {
+            None
+        };
         tree.snapshot().await?;
         let files = file_list(&tree, &self.base()).await?;
         let diff = tree.diff(&self.base()).await?;
@@ -313,7 +360,7 @@ impl<'a> Driver<'a> {
             .review
             .clone()
             .filter(|_| cause != RepairCause::Tests);
-        let prompt = Brief {
+        let mut prompt = Brief {
             changed_files: &files,
             diff: Some(&diff),
             test_report: Some(&report),
@@ -322,6 +369,9 @@ impl<'a> Driver<'a> {
             ..self.brief()
         }
         .debugger();
+        if let Some(news) = news {
+            prompt.push_str(&format!("\n{news}\n"));
+        }
         let escalating = self.run.escalated && cause == RepairCause::Tests;
         let done = self.agent(Role::Debugger, prompt, escalating).await?;
         self.after_writing(done.handoff).await
@@ -348,7 +398,9 @@ impl<'a> Driver<'a> {
         }
         self.run.test_attempt += 1;
         self.run.verified = None;
-        self.run.verified_tree = Some(snapshot);
+        self.run.verification = None;
+        self.run.combined = None;
+        self.run.verified_tree = Some(snapshot.clone());
         self.run.review = self
             .run
             .review
@@ -356,47 +408,64 @@ impl<'a> Driver<'a> {
             .filter(|_| self.run.repair == Some(RepairCause::Review));
         self.save().await?;
 
-        let checks = verify::checks(tree.root(), &self.engine.config.verify);
-        let mut passed = true;
-        for command in &checks.setup {
-            // Later results would be meaningless without a working setup.
-            if !self.check(&tree, command).await? {
-                passed = false;
-                break;
-            }
-        }
-        if passed {
-            for command in &checks.commands {
-                passed &= self.check(&tree, command).await?;
-            }
-        }
-        if checks.commands.is_empty() && passed {
+        let (verification, outcomes) = Box::pin(self.verify_change(&snapshot)).await?;
+        let broken = outcomes.iter().any(|o| !o.passed);
+        let status = verification.status;
+        self.run.verified = match status.verdict() {
+            _ if status == Status::Unverified => None,
+            Some(true) => Some(true),
+            None if !broken => None,
+            _ => Some(false),
+        };
+        if status == Status::Unverified {
             self.warn("No checks are configured or detected, so this change is unverified. Set verify.commands.").await?;
-        } else {
-            self.run.verified = Some(passed);
         }
+        let marked = verification
+            .concerns
+            .iter()
+            .any(|c| c.kind == ConcernKind::ConflictMarkers);
+        let nothing_fixed = verification.fixed.is_empty();
+        self.run.verification = Some(verification);
 
         let profile = self.profile()?;
-        if !passed {
+        // A check that failed before and still fails without saying why may
+        // well be what the task is about.
+        let failed = marked
+            || matches!(status, Status::Failed | Status::Regression)
+            || (status == Status::Inconclusive && broken);
+        // One attempt to do better; whether the result is acceptable is then
+        // for the reviewer and the person to say.
+        let doubtful = status == Status::Compromised
+            || (status == Status::PreExistingFailures
+                && nothing_fixed
+                && self.assessment().kind == TaskKind::Bugfix);
+        if failed || (doubtful && self.run.test_repairs == 0) {
             if self.run.test_repairs < profile.max_repairs {
                 self.run.test_repairs += 1;
+                let what = match status {
+                    Status::Compromised => "the change altered how it is checked",
+                    Status::PreExistingFailures => "the failing tests still fail",
+                    _ => "checks failed",
+                };
                 let reason = format!(
-                    "checks failed; repair {} of {}",
+                    "{what}; repair {} of {}",
                     self.run.test_repairs, profile.max_repairs
                 );
                 self.run.repair = Some(RepairCause::Tests);
                 return Ok(self.go(RunState::Repairing, Some(reason)).await?);
             }
-            if !self.run.escalated && self.can_escalate(&profile).await? {
+            if failed && !self.run.escalated && self.can_escalate(&profile).await? {
                 self.run.escalated = true;
                 self.run.repair = Some(RepairCause::Tests);
                 let reason = Some("checks still fail; escalating once to a stronger agent".into());
                 return Ok(self.go(RunState::Repairing, reason).await?);
             }
-            return Err(Halt::Attention(format!(
-                "checks still fail after {} automatic repair(s); the workspace is preserved",
-                self.run.test_repairs
-            )));
+            if failed {
+                return Err(Halt::Attention(format!(
+                    "checks still fail after {} automatic repair(s); the workspace is preserved",
+                    self.run.test_repairs
+                )));
+            }
         }
         let next = if profile.wants_review(&self.assessment()) {
             RunState::Reviewing
@@ -404,46 +473,6 @@ impl<'a> Driver<'a> {
             RunState::AwaitingFinalApproval
         };
         Ok(self.go(next, None).await?)
-    }
-
-    /// Runs one command and records its real outcome.
-    async fn check(&mut self, tree: &Repo, command: &[String]) -> Phase<bool> {
-        let line = verify::display(command);
-        self.event(EventKind::TestStarted {
-            command: line.clone(),
-        })
-        .await?;
-        let limit = Duration::from_secs(self.engine.config.limits.test_timeout_secs);
-        let started = Instant::now();
-        let record = match verify::run(tree.root(), command, limit, &self.cancel).await {
-            Ok(done) if done.end == End::Cancelled => return Err(Halt::Cancelled),
-            Ok(done) => TestRecord {
-                attempt: self.run.test_attempt,
-                command: line,
-                passed: done.success(),
-                exit_code: done.exit_code,
-                timed_out: done.end == End::TimedOut,
-                duration_ms: millis(done.duration),
-                stdout: done.stdout,
-                stderr: done.stderr,
-            },
-            // An agent cannot fix a missing program by editing code.
-            Err(e) => {
-                return Err(Halt::Attention(format!(
-                    "the check `{line}` could not be started: {e}"
-                )));
-            }
-        };
-        self.engine.store.save_test(self.run.id, &record).await?;
-        self.event(EventKind::TestFinished {
-            command: record.command,
-            passed: record.passed,
-            exit_code: record.exit_code,
-            timed_out: record.timed_out,
-            duration_ms: millis(started.elapsed()),
-        })
-        .await?;
-        Ok(record.passed)
     }
 
     async fn review(&mut self) -> Phase {
@@ -536,39 +565,159 @@ impl<'a> Driver<'a> {
     }
 
     async fn integrate(&mut self) -> Phase {
-        let (Some(info), Some(tree)) = (self.run.workspace.clone(), self.run.verified_tree.clone())
-        else {
-            return Err(Halt::Attention("there is nothing to integrate".into()));
-        };
-        let title = title(&self.run.request.task);
-        let result = async {
-            worktree(&self.run)?.commit_tree(&tree, &title).await?;
-            let Some(target) = &info.target_branch else {
-                return Err(GitError::Refused(format!(
-                    "the run started from a detached HEAD; merge the branch '{}' yourself",
-                    info.branch
-                ))
-                .into());
-            };
-            let repo = Repo::at(&self.run.request.repo);
-            Ok(repo.integrate(&info.branch, target, &title).await?)
-        };
-        match result.await {
-            Ok(commit) => {
+        match self.try_integrate().await {
+            Ok(Some(commit)) => {
                 self.run.integrated_commit = Some(commit);
                 self.run.error = None;
                 Ok(self.go(RunState::Completed, None).await?)
             }
+            Ok(None) => Ok(()),
             // The work is still approved in substance; let the user fix the
             // obstacle and approve again.
-            Err(EngineError::Git(e)) => {
+            Err(Halt::Error(EngineError::Git(e))) => {
                 self.run.error = Some(e.to_string());
                 Ok(self
                     .go(RunState::AwaitingFinalApproval, Some(e.to_string()))
                     .await?)
             }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e),
         }
+    }
+
+    /// Integrates the approved content and returns the commit, or `None` after
+    /// sending the run back for a new decision.
+    async fn try_integrate(&mut self) -> Phase<Option<String>> {
+        let refuse = |why: String| Err(GitError::Refused(why).into());
+        let (Some(info), Some(tree)) = (self.run.workspace.clone(), self.run.verified_tree.clone())
+        else {
+            return Err(Halt::Attention("there is nothing to integrate".into()));
+        };
+        let title = title(&self.run.request.task);
+        let source = worktree(&self.run)?.commit_tree(&tree, &title).await?;
+        let Some(target) = &info.target_branch else {
+            return refuse(format!(
+                "the run started from a detached HEAD; merge the branch '{}' yourself",
+                info.branch
+            ));
+        };
+        let repo = Repo::at(&self.run.request.repo);
+        repo.ready_for(target, &source).await?;
+        let head = repo.head().await?;
+        if repo.contains(&head, &source).await? {
+            // An earlier attempt got this far before it was interrupted.
+            return Ok(Some(source));
+        }
+        if head == info.base_commit {
+            repo.fast_forward(target, &head, &source).await?;
+            return Ok(Some(source));
+        }
+        if !repo.contains(&head, &info.base_commit).await? {
+            return refuse(format!(
+                "'{target}' no longer contains the commit this run started from; merge the branch '{}' yourself",
+                info.branch
+            ));
+        }
+
+        // The approval was for another state of the target branch.
+        if let Some(combined) = self.run.combined_with(&head)
+            && !matches!(
+                combined.verification.status,
+                Status::Failed | Status::Regression
+            )
+            && repo.tree_of(&combined.commit).await.is_ok()
+        {
+            let commit = combined.commit.clone();
+            repo.fast_forward(target, &head, &commit).await?;
+            return Ok(Some(commit));
+        }
+        let conflicts = repo.conflicts(&head, &source).await?;
+        if !conflicts.is_empty() {
+            return refuse(format!(
+                "'{target}' has newer commits that conflict in {}; request changes to have an agent resolve this",
+                conflicts.join(", ")
+            ));
+        }
+        self.event(EventKind::Note {
+            message: format!(
+                "'{target}' has newer commits; checking the change together with them"
+            ),
+        })
+        .await?;
+        let combined = Box::pin(self.combine(&head, &source, &title)).await?;
+        let result = &combined.verification;
+        let reason = if matches!(result.status, Status::Failed | Status::Regression) {
+            let why = format!(
+                "'{target}' has newer commits, and together with them the checks fail; request changes to have this fixed\n{}",
+                result.describe()
+            );
+            self.run.error = Some(why.clone());
+            why
+        } else {
+            self.run.error = None;
+            format!(
+                "'{target}' has newer commits. The combined result was checked ({}); approve it to integrate",
+                result.status.as_str().replace('_', " ")
+            )
+        };
+        self.run.combined = Some(combined);
+        self.go(RunState::AwaitingFinalApproval, Some(reason))
+            .await?;
+        Ok(None)
+    }
+
+    /// Brings newer commits of the target branch into the worktree, so that
+    /// requested changes are made to the code they will be merged into.
+    /// Returns what the agent has to know about it.
+    async fn catch_up(&mut self, tree: &Repo) -> Phase<Option<String>> {
+        let Some(info) = self.run.workspace.clone() else {
+            return Ok(None);
+        };
+        let Some(target) = &info.target_branch else {
+            return Ok(None);
+        };
+        let incoming = match tree.merging().await? {
+            // Interrupted right after the merge.
+            Some(commit) if commit != info.base_commit => commit,
+            Some(_) => return Ok(None),
+            None => {
+                let repo = Repo::at(&self.run.request.repo);
+                let Some(head) = repo.branch_head(target).await? else {
+                    return Ok(None);
+                };
+                if tree.contains("HEAD", &head).await?
+                    || !tree.contains(&head, &info.base_commit).await?
+                {
+                    return Ok(None);
+                }
+                let snapshot = tree.snapshot().await?;
+                tree.commit_tree(&snapshot, &title(&self.run.request.task))
+                    .await?;
+                tree.merge_into_worktree(&head).await?;
+                head
+            }
+        };
+        if let Some(workspace) = &mut self.run.workspace {
+            workspace.base_commit = incoming.clone();
+        }
+        self.run.combined = None;
+        self.run.error = None;
+        self.save().await?;
+        tree.snapshot().await?;
+        let marked = tree.conflict_markers(&incoming, "").await?;
+        let mut message = format!("Newer commits of '{target}' were merged into the directory.");
+        if !marked.is_empty() {
+            message.push_str(&format!(
+                " Resolve the conflict markers in: {}.",
+                marked.join(", ")
+            ));
+        }
+        self.event(EventKind::Note {
+            message: message.clone(),
+        })
+        .await?;
+        // What worked before has to be established anew.
+        Box::pin(self.ensure_plan()).await?;
+        Ok(Some(message))
     }
 }
 

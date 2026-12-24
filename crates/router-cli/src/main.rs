@@ -55,7 +55,12 @@ enum Command {
     /// Stop a run; its workspace is kept
     Cancel { run: String },
     /// Approve a plan, or integrate a finished change
-    Approve { run: String },
+    Approve {
+        run: String,
+        /// Approve although the checks leave open whether the change is right
+        #[arg(long)]
+        accept_concerns: bool,
+    },
     /// End a run without integrating it
     Reject {
         run: String,

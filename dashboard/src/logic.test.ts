@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
-import { cost, parseDiff, percent, phases, status, timeline } from "./logic";
-import type { RunEvent } from "./types";
+import { cost, needsAcceptance, parseDiff, percent, phases, status, timeline } from "./logic";
+import type { RunEvent, Verification } from "./types";
 
 const event = (id: number, rest: object) => ({ id, run_id: "r", at: "", ...rest }) as RunEvent;
 
@@ -14,6 +14,17 @@ test("unknown and estimated costs are not presented as charges", () => {
 test("an interrupted run does not look like it is progressing", () => {
   expect(status({ state: "testing", interrupted: true })).toEqual({ label: "Interrupted", tone: "bad" });
   expect(status({ state: "awaiting_final_approval", interrupted: false }).tone).toBe("wait");
+});
+
+test("open concerns have to be accepted before integrating", () => {
+  const v = (status: Verification["status"], blocking = false) => ({
+    status, summary: "", new_failures: [], remaining_failures: [], fixed: [], flaky: [],
+    concerns: [{ kind: "test_changed", path: "a", message: "", blocking }],
+  }) satisfies Verification;
+  const run = (verification: Verification | null, combined: Verification | null = null) =>
+    needsAcceptance({ verification, combined: combined && { target_commit: "t", commit: "c", verification: combined } });
+  expect([run(null), run(v("passed")), run(v("pre_existing_failures"))]).toEqual([false, false, false]);
+  expect([run(v("passed", true)), run(v("compromised")), run(v("passed"), v("flaky"))]).toEqual([true, true, true]);
 });
 
 test("the timeline joins streamed text per step and hides routine approvals", () => {

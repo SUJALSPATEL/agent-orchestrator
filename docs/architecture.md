@@ -23,6 +23,16 @@ the process dies, the lease expires after 20 seconds and the run is shown as int
 **Approval is tied to content.** The git tree that passed the checks is recorded; if the
 worktree changes afterwards, approval is refused until it is checked again.
 
+**Checks are fixed before the change.** The commands, the files that define them and the
+results on the starting commit are stored in the database, out of reach of agents. If a change
+edits existing tests or their configuration, `router-workspace::integrity` composes a tree of
+the new code with the original tests, which is checked as well. `router-core::verification`
+turns all observations into one result.
+
+**What arrives is what was checked.** The target branch only ever moves forward to a commit
+whose content was checked. If it has newer commits, the merge is made and checked in the
+checking worktree, and the approval, which was for another state, has to be given again.
+
 ## Development
 
 ```sh

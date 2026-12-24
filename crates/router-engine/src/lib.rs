@@ -5,6 +5,7 @@
 //! moves a run from phase to phase, persisting each step before the next.
 
 mod app;
+mod checks;
 pub mod doctor;
 mod driver;
 mod engine;

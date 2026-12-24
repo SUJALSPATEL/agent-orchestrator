@@ -203,9 +203,17 @@ pub(crate) async fn get_events(
 #[derive(Deserialize)]
 #[serde(tag = "choice", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum DecisionBody {
-    Approve {},
-    Reject { comment: Option<String> },
-    RequestChanges { comment: String },
+    Approve {
+        /// Required if the checks leave open whether the change is right.
+        #[serde(default)]
+        accept_concerns: bool,
+    },
+    Reject {
+        comment: Option<String>,
+    },
+    RequestChanges {
+        comment: String,
+    },
 }
 
 pub(crate) async fn decide(
@@ -214,7 +222,10 @@ pub(crate) async fn decide(
     body: Result<Json<DecisionBody>, JsonRejection>,
 ) -> Result<Json<RunRecord>> {
     let choice = match body?.0 {
-        DecisionBody::Approve {} => Choice::Approve,
+        DecisionBody::Approve {
+            accept_concerns: true,
+        } => Choice::ApproveDespiteConcerns,
+        DecisionBody::Approve { .. } => Choice::Approve,
         DecisionBody::Reject { comment } => Choice::Reject { comment },
         DecisionBody::RequestChanges { comment } if comment.trim().is_empty() => {
             return Err(ApiError::BadRequest("say which changes you want".into()));

@@ -1,201 +1,17 @@
 //! Complete runs with scripted agents, a real repository, a real database and
 //! real check processes.
 
-use async_trait::async_trait;
+mod common;
+
+use common::*;
 use router_agents::*;
-use router_core::{
-    Capabilities, Config, Cost, EventKind, Role, RunState, config::Adapter, handoff::Verdict,
-    redact::Redactor, run::RunRequest,
-};
-use router_engine::{Choice, Engine, EngineError};
-use router_store::Store;
-use router_workspace::ProcessSpec;
+use router_core::{Cost, EventKind, Role, RunState, handoff::Verdict, run::RunRequest};
+use router_engine::{Choice, EngineError};
 use std::{
-    path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
-
-type Act = dyn Fn(&AgentTask, usize) -> Result<String, AgentError> + Send + Sync;
-
-/// Acts through a closure that receives the task and how often it was called.
-struct Scripted {
-    act: Box<Act>,
-    calls: AtomicUsize,
-    prompts: Mutex<Vec<(Role, String)>>,
-    hang: bool,
-    cost: Cost,
-}
-
-#[async_trait]
-impl CodingAgent for Scripted {
-    fn capabilities(&self) -> Capabilities {
-        Adapter::ClaudeSdk.capabilities()
-    }
-    async fn probe(&self) -> Probe {
-        Probe::ready(None, Auth::Ready, "scripted")
-    }
-    async fn run(&self, task: &AgentTask, context: &AgentContext) -> AgentReport {
-        self.prompts
-            .lock()
-            .unwrap()
-            .push((task.role, task.prompt.clone()));
-        let call = self.calls.fetch_add(1, Ordering::SeqCst);
-        if self.hang {
-            context.cancel.cancelled().await;
-            return AgentReport::new(Err(AgentError::Cancelled));
-        }
-        let _ = context.events.send(AgentEvent::Text("working".into()));
-        let mut report = AgentReport::new((self.act)(task, call));
-        report.cost = self.cost;
-        report
-    }
-}
-
-fn scripted(
-    act: impl Fn(&AgentTask, usize) -> Result<String, AgentError> + Send + Sync + 'static,
-) -> Scripted {
-    Scripted {
-        act: Box::new(act),
-        calls: AtomicUsize::new(0),
-        prompts: Mutex::default(),
-        hang: false,
-        cost: Cost::Unknown,
-    }
-}
-
-const APPROVE: &str = r#"{"verdict":"approve","summary":"fine"}"#;
-const PLAN: &str = r#"{"summary":"do it","steps":["one"],"acceptance_criteria":["value is good"]}"#;
-
-fn write(task: &AgentTask, content: &str) {
-    std::fs::write(task.cwd.join("value.txt"), content).unwrap();
-}
-
-/// Plans, writes `good` and approves.
-fn capable() -> Scripted {
-    scripted(|task, _| {
-        Ok(match task.role {
-            Role::Planner => PLAN.into(),
-            Role::Reviewer => APPROVE.into(),
-            role => {
-                if role.writes() {
-                    write(task, "good\n");
-                }
-                "done".into()
-            }
-        })
-    })
-}
-
-struct World {
-    dir: tempfile::TempDir,
-    repo: PathBuf,
-    store: Store,
-}
-
-async fn git(dir: &Path, args: &[&str]) -> String {
-    let done = ProcessSpec::new("git", dir)
-        .args(args.iter().copied())
-        .run(None, Duration::from_secs(30), &CancellationToken::new())
-        .await
-        .unwrap();
-    assert!(done.success(), "git {args:?}: {}", done.stderr);
-    done.stdout
-}
-
-impl World {
-    async fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("a repo");
-        std::fs::create_dir(&repo).unwrap();
-        git(&repo, &["init", "-q", "-b", "main"]).await;
-        for (key, value) in [
-            ("user.name", "T"),
-            ("user.email", "t@example.com"),
-            ("core.autocrlf", "false"),
-        ] {
-            git(&repo, &["config", key, value]).await;
-        }
-        std::fs::write(repo.join("value.txt"), "original\n").unwrap();
-        git(&repo, &["add", "."]).await;
-        git(&repo, &["commit", "-qm", "init"]).await;
-        let store = Store::open(&dir.path().join("db"), Redactor::default())
-            .await
-            .unwrap();
-        Self { dir, repo, store }
-    }
-
-    /// Agents are named `a`, `b`, ... and preferred in that order. The check
-    /// is a real process that passes only if value.txt contains "good".
-    fn engine(&self, agents: Vec<Arc<Scripted>>, extra: &str) -> Engine {
-        let names: Vec<_> = (b'a'..)
-            .take(agents.len())
-            .map(|c| char::from(c).to_string())
-            .collect();
-        let mut toml = String::from("default_profile = \"test\"\n");
-        if !extra.contains("[verify]") {
-            toml.push_str("[verify]\ncommands = [[\"git\", \"grep\", \"--no-index\", \"-q\", \"good\", \"--\", \"value.txt\"]]\n");
-        }
-        for name in &names {
-            toml.push_str(&format!(
-                "[agents.{name}]\nadapter = \"claude-sdk\"\nenabled = true\n"
-            ));
-        }
-        toml.push_str(extra);
-        toml.push_str("[profiles.test.roles]\n");
-        for role in ["planner", "implementer", "debugger", "reviewer", "general"] {
-            toml.push_str(&format!("{role} = {names:?}\n"));
-        }
-        let config = Config::load(&[("test".into(), toml)]).unwrap();
-        let mut registry = Registry::default();
-        for (name, agent) in names.iter().zip(agents) {
-            registry.insert(name, agent);
-        }
-        Engine::new(
-            self.store.clone(),
-            Arc::new(config),
-            registry,
-            self.dir.path().join("trees"),
-        )
-    }
-
-    fn request(&self, task: &str) -> RunRequest {
-        RunRequest {
-            task: task.into(),
-            repo: self.repo.clone(),
-            profile: "test".into(),
-            role: None,
-            agent: None,
-            role_agents: Default::default(),
-            model: None,
-            max_cost_usd: None,
-        }
-    }
-
-    async fn run(&self, engine: &Engine, request: RunRequest) -> router_core::RunRecord {
-        let execution = engine.submit(request).await.unwrap();
-        engine
-            .drive(execution, CancellationToken::new())
-            .await
-            .unwrap()
-    }
-
-    fn value(&self) -> String {
-        std::fs::read_to_string(self.repo.join("value.txt")).unwrap()
-    }
-}
-
-async fn decide(engine: &Engine, id: uuid::Uuid, choice: Choice) -> router_core::RunRecord {
-    let execution = engine.decide(id, choice).await.unwrap();
-    engine
-        .drive(execution, CancellationToken::new())
-        .await
-        .unwrap()
-}
 
 #[tokio::test]
 async fn a_change_is_planned_checked_reviewed_and_integrated_only_after_approval() {
@@ -277,7 +93,9 @@ async fn failing_checks_are_repaired_a_bounded_number_of_times_and_then_escalate
         [Role::Implementer, Role::Debugger, Role::Debugger]
     );
     assert_eq!(roles(&b), [Role::Debugger]);
-    assert_eq!(world.store.tests(run.id).await.unwrap().len(), 4);
+    let tests = world.store.tests(run.id).await.unwrap();
+    let (before, after): (Vec<_>, Vec<_>) = tests.iter().partition(|t| t.attempt == 0);
+    assert_eq!((before.len(), after.len()), (1, 4));
     assert!(
         run.workspace.unwrap().worktree.join("value.txt").exists(),
         "the work is preserved"

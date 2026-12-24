@@ -15,9 +15,12 @@ discover → explore → plan → implement → test ⇄ repair → review → y
 ```
 
 - **Your branch is safe.** Work happens in a separate worktree and is merged only after you
-  approve that exact content. The program never pushes, force-resets, stashes or cleans.
-- **Checks decide, not claims.** Your test command must pass; an agent saying it is done is
-  not enough. Failed checks go back to the agent a limited number of times.
+  approve that exact content. If your branch has moved on, the combination is checked first and
+  needs a new approval. The program never pushes, force-resets, stashes or cleans your files.
+- **Checks decide, not claims.** Your tests run before and after the change, so old failures
+  are not blamed on it and new ones are. Editing the tests or how they are run does not help:
+  the original ones run too, and you are told. Failures go back to the agent a limited number
+  of times.
 - **Costs are honest.** Charges, estimates, subscription use and unknown prices are kept
   apart.
 - **Runs survive.** Everything is stored in SQLite; an interrupted run can be resumed.
@@ -58,7 +61,7 @@ router serve                    # dashboard on 127.0.0.1
 |---|---|
 | `run TASK` | Start; `--profile economy`, `--role reviewer`, `--agent codex`, `--assign reviewer=claude`, `--max-cost 2` |
 | `runs`, `inspect`, `logs -f`, `diff` | Look at runs |
-| `approve`, `revise -m "..."`, `reject` | Decide about a plan or a finished change |
+| `approve`, `revise -m "..."`, `reject` | Decide about a plan or a finished change (`approve --accept-concerns` if the checks leave doubts) |
 | `resume`, `cancel`, `clean` | Continue, stop, or remove finished workspaces |
 | `agents`, `providers`, `stats`, `doctor` | Availability, cost and reliability |
 | `config`, `config path`, `config trust` | Show settings, or accept a project's settings |

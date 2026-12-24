@@ -1,8 +1,15 @@
 //! Running the project's own checks and summarising what went wrong.
 
 use crate::process::{End, Finished, ProcessError, ProcessSpec};
-use router_core::{config::Verify, handoff::clip_start};
-use std::{path::Path, time::Duration};
+use router_core::{
+    config::Verify,
+    handoff::{clip, clip_start},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 pub type CommandLine = Vec<String>;
@@ -65,7 +72,7 @@ fn detect(root: &Path) -> Checks {
             ("npm", &["npm", "install", "--no-package-lock"])
         };
         // Plain `node --test` projects need no installation.
-        if script.dependencies && !root.join("node_modules").is_dir() {
+        if script.dependencies {
             checks.setup.push(line(install));
         }
         checks.commands.push(line(&[manager, "test"]));
@@ -116,13 +123,80 @@ pub async fn run(
     let (program, args) = command
         .split_first()
         .ok_or_else(|| ProcessError::NotFound(String::new()))?;
-    ProcessSpec::new(program, root)
-        .args(args.iter().cloned())
+    let mut spec = ProcessSpec::new(program, root);
+    // Test names are read from the output; the caller stores less of it.
+    spec.keep_output = 4 * 1024 * 1024;
+    spec.args(args.iter().cloned())
         // Non-interactive output: no watch modes, prompts or colour codes.
         .env("CI", "1")
         .env("NO_COLOR", "1")
+        // Name every test, so that results can be compared one by one.
+        .env("PYTEST_ADDOPTS", &pytest_options())
         .run(None, timeout, cancel)
         .await
+}
+
+fn pytest_options() -> String {
+    let own = std::env::var("PYTEST_ADDOPTS").unwrap_or_default();
+    format!("{own} -rap").trim().to_string()
+}
+
+/// Error messages without paths and numbers, to recognise the same failure in
+/// another directory or at another time.
+pub fn signature(root: &Path, stdout: &str, stderr: &str) -> String {
+    let native = root.to_string_lossy().to_string();
+    let slashes = native.replace('\\', "/");
+    let telling = ["error", "fail", "exception", "cannot", "not found"];
+    let lines: Vec<_> = stdout
+        .lines()
+        .chain(stderr.lines())
+        .filter(|line| {
+            let line = line.to_ascii_lowercase();
+            telling.iter().any(|word| line.contains(word))
+        })
+        .take(50)
+        .map(|line| {
+            let line = line.replace(&native, "").replace(&slashes, "");
+            line.chars().filter(|c| !c.is_ascii_digit()).collect()
+        })
+        .collect::<Vec<String>>();
+    clip(&lines.join("\n"), 4000)
+}
+
+/// Programs that are certain to do nothing else when asked for a version.
+const KNOWN_PROGRAMS: &[&str] = &[
+    "cargo", "npm", "pnpm", "yarn", "npx", "node", "bun", "deno", "go", "python", "python3", "py",
+    "uv", "pytest", "tox", "make", "just", "dotnet", "mvn", "gradle", "ruby", "bundle", "php",
+    "git",
+];
+
+/// What each well-known program used by the checks calls its version. Programs
+/// that cannot be started are left out.
+pub async fn versions(root: &Path, commands: &[CommandLine]) -> BTreeMap<String, String> {
+    let programs: BTreeSet<_> = commands
+        .iter()
+        .filter_map(|c| c.first())
+        .filter(|program| KNOWN_PROGRAMS.contains(&program.as_str()))
+        .collect();
+    let asked = programs.into_iter().map(|program| async move {
+        let flag = if program == "go" {
+            "version"
+        } else {
+            "--version"
+        };
+        let done = ProcessSpec::new(program, root)
+            .args([flag])
+            .run(None, Duration::from_secs(20), &CancellationToken::new())
+            .await
+            .ok()?;
+        let line = done.stdout.lines().chain(done.stderr.lines()).next()?;
+        Some((program.clone(), line.trim().chars().take(100).collect()))
+    });
+    futures_util::future::join_all(asked)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// The part of a failed command's output most likely to explain the failure.
@@ -219,7 +293,7 @@ mod tests {
         let explicit = Verify {
             commands: vec![line(&["make", "check"])],
             autodetect: true,
-            setup: vec![],
+            ..Default::default()
         };
         assert_eq!(
             checks(dir.path(), &explicit).commands,

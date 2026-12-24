@@ -18,6 +18,16 @@ export interface Review {
   independent: boolean;
 }
 
+export type VerificationStatus =
+  | "passed" | "fixed" | "pre_existing_failures" | "failed" | "regression" | "flaky" | "inconclusive"
+  | "compromised" | "unverified";
+export interface Concern { kind: string; path: string | null; message: string; blocking: boolean }
+export interface Verification {
+  status: VerificationStatus; summary: string; concerns: Concern[];
+  new_failures: string[]; remaining_failures: string[]; fixed: string[]; flaky: string[];
+}
+export type Stage = "baseline" | "change" | "rerun" | "original" | "combined" | "target";
+
 export interface Run {
   id: string;
   request: { task: string; repo: string; profile: string; role: Role | null };
@@ -28,6 +38,9 @@ export interface Run {
   workspace: { worktree: string; branch: string; target_branch: string | null } | null;
   plan: Plan | null;
   verified: boolean | null;
+  verification: Verification | null;
+  /** The change merged with newer commits of the target branch. */
+  combined: { target_commit: string; commit: string; verification: Verification } | null;
   review: Review | null;
   handoff_file: string | null;
   answer: string | null;
@@ -49,7 +62,7 @@ export interface Step {
   duration_ms: number | null; usage: Usage; cost: Cost; tool_calls: number; error: string | null;
 }
 export interface TestResult {
-  attempt: number; command: string; passed: boolean; exit_code: number | null; timed_out: boolean;
+  attempt: number; stage: Stage; command: string; passed: boolean; exit_code: number | null; timed_out: boolean;
   duration_ms: number; stdout: string; stderr: string;
 }
 export interface RunDetail {
@@ -68,8 +81,9 @@ export type RunEvent = { id: number; run_id: string; at: string } & (
   | { type: "agent_tool"; step_id: string; name: string; detail: string }
   | { type: "permission"; step_id: string; action: string; allowed: boolean; reason: string }
   | { type: "agent_finished"; step_id: string; role: Role; agent: string; ok: boolean; duration_ms: number; usage: Usage; cost: Cost; error: string | null }
-  | { type: "test_started"; command: string }
-  | { type: "test_finished"; command: string; passed: boolean; exit_code: number | null; timed_out: boolean; duration_ms: number }
+  | { type: "test_started"; stage: Stage; command: string }
+  | { type: "verified"; status: VerificationStatus; summary: string; concerns: string[] }
+  | { type: "test_finished"; stage: Stage; command: string; passed: boolean; exit_code: number | null; timed_out: boolean; duration_ms: number }
   | { type: "reviewed"; verdict: Review["verdict"]; findings: number; independent: boolean }
   | { type: "decision"; gate: string; approved: boolean; comment: string | null }
   | { type: "note"; message: string }
@@ -99,4 +113,4 @@ export interface ConfigInfo {
   untrusted: string | null; file: string; text: string;
 }
 export interface Check { area: string; name: string; status: "ok" | "warning" | "problem"; detail: string; fix: string | null }
-export type Choice = { choice: "approve" } | { choice: "reject"; comment?: string } | { choice: "request_changes"; comment: string };
+export type Choice = { choice: "approve"; accept_concerns?: boolean } | { choice: "reject"; comment?: string } | { choice: "request_changes"; comment: string };

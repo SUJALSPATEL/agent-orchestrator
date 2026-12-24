@@ -195,3 +195,42 @@ async fn statistics_keep_reported_estimated_and_unknown_costs_apart() {
     let history = store.history(Role::Implementer).await.unwrap()["a"];
     assert_eq!((history.samples, history.successes), (3, 2));
 }
+
+#[tokio::test]
+async fn an_older_database_is_upgraded_without_losing_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let id = {
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let old = sqlx::SqlitePool::connect_with(options).await.unwrap();
+        sqlx::raw_sql(include_str!("../src/schema.sql"))
+            .execute(&old)
+            .await
+            .unwrap();
+        let run = run("before the upgrade");
+        sqlx::query("INSERT INTO runs (id, state, created_at, updated_at, data) VALUES (?, 'testing', 0, 0, ?)")
+            .bind(run.id.to_string())
+            .bind(serde_json::to_string(&run).unwrap())
+            .execute(&old)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO test_results (run_id, attempt, command, passed, timed_out, duration_ms, stdout, stderr, at) VALUES (?, 1, 'x', 1, 0, 5, '', '', 0)")
+            .bind(run.id.to_string())
+            .execute(&old)
+            .await
+            .unwrap();
+        sqlx::raw_sql("PRAGMA user_version = 1")
+            .execute(&old)
+            .await
+            .unwrap();
+        old.close().await;
+        run.id
+    };
+    for _ in 0..2 {
+        let store = Store::open(&path, Redactor::default()).await.unwrap();
+        let tests = store.tests(id).await.unwrap();
+        assert_eq!((tests.len(), tests[0].stage), (1, Default::default()));
+    }
+}

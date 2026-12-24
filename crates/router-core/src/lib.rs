@@ -14,7 +14,9 @@ pub mod redact;
 pub mod routing;
 pub mod run;
 pub mod state;
+pub mod testing;
 pub mod usage;
+pub mod verification;
 
 pub use config::Config;
 pub use domain::*;

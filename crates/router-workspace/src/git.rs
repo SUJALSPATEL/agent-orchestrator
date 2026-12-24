@@ -1,11 +1,12 @@
 //! Isolated worktrees and guarded integration.
 //!
-//! The user's own working tree is only ever changed by [`Repo::integrate`],
-//! which refuses unless the result is known in advance to be clean.
+//! The user's own working tree is only ever changed by [`Repo::fast_forward`],
+//! which moves the branch to a commit that has already been checked, or refuses.
 
 use crate::process::{Finished, ProcessError, ProcessSpec, resolve};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     time::Duration,
@@ -40,6 +41,13 @@ pub struct ChangedFile {
     pub path: String,
 }
 
+/// A file as git stores it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub mode: String,
+    pub id: String,
+}
+
 /// A checkout: either the user's repository or one of our worktrees.
 #[derive(Debug, Clone)]
 pub struct Repo {
@@ -71,6 +79,17 @@ impl Repo {
     }
 
     async fn try_git(&self, args: &[&str]) -> Result<Finished> {
+        self.try_git_with(args, None, None).await
+    }
+
+    /// `index` replaces the index file, for building trees without touching
+    /// any checkout.
+    async fn try_git_with(
+        &self,
+        args: &[&str],
+        input: Option<&str>,
+        index: Option<&Path>,
+    ) -> Result<Finished> {
         let mut spec = ProcessSpec::new("git", &self.root)
             .args(["-c", "core.quotepath=off", "-c", "core.fsmonitor=false"])
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -81,14 +100,26 @@ impl Repo {
         if cfg!(windows) {
             spec = spec.args(["-c", "core.longpaths=true"]);
         }
+        if let Some(index) = index {
+            spec = spec.env("GIT_INDEX_FILE", &index.to_string_lossy());
+        }
         Ok(spec
             .args(args.iter().copied())
-            .run(None, TIMEOUT, &CancellationToken::new())
+            .run(input, TIMEOUT, &CancellationToken::new())
             .await?)
     }
 
     async fn git(&self, args: &[&str]) -> Result<String> {
-        let done = self.try_git(args).await?;
+        self.git_with(args, None, None).await
+    }
+
+    async fn git_with(
+        &self,
+        args: &[&str],
+        input: Option<&str>,
+        index: Option<&Path>,
+    ) -> Result<String> {
+        let done = self.try_git_with(args, input, index).await?;
         if done.success() {
             return Ok(done.stdout);
         }
@@ -281,11 +312,59 @@ impl Repo {
         self.head().await
     }
 
-    /// Merges `branch` into the checked-out branch, which must be `target`.
-    ///
-    /// Everything that could go wrong is checked first, so a refusal leaves the
-    /// repository exactly as it was.
-    pub async fn integrate(&self, branch: &str, target: &str, message: &str) -> Result<String> {
+    /// Whether every commit of `ancestor` is contained in `commit`.
+    pub async fn contains(&self, commit: &str, ancestor: &str) -> Result<bool> {
+        let done = self
+            .try_git(&["merge-base", "--is-ancestor", ancestor, commit])
+            .await?;
+        Ok(done.success())
+    }
+
+    /// The commit a local branch points to.
+    pub async fn branch_head(&self, branch: &str) -> Result<Option<String>> {
+        let name = format!("refs/heads/{branch}^{{commit}}");
+        let done = self
+            .try_git(&["rev-parse", "--quiet", "--verify", &name])
+            .await?;
+        Ok(done.success().then(|| done.stdout.trim().to_string()))
+    }
+
+    pub async fn tree_of(&self, commit: &str) -> Result<String> {
+        self.line(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")])
+            .await
+    }
+
+    /// Files in which merging two commits conflicts.
+    pub async fn conflicts(&self, ours: &str, theirs: &str) -> Result<Vec<String>> {
+        let merge = self
+            .try_git(&[
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                ours,
+                theirs,
+            ])
+            .await?;
+        match merge.exit_code {
+            Some(0) => Ok(vec![]),
+            Some(1) => Ok(merge
+                .stdout
+                .lines()
+                .skip(1)
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect()),
+            _ => Err(GitError::Failed {
+                command: "merge-tree".into(),
+                message: merge.stderr.trim().into(),
+            }),
+        }
+    }
+
+    /// Checks that the checked-out branch is `target` and can be moved to
+    /// include `incoming` without touching the user's own changes.
+    pub async fn ready_for(&self, target: &str, incoming: &str) -> Result<()> {
         let refuse = |why: String| Err(GitError::Refused(why));
         match self.branch().await? {
             Some(current) if current == target => {}
@@ -317,69 +396,210 @@ impl Repo {
         {
             return refuse("there are staged changes; commit or unstage them first".into());
         }
-        let merge = self
-            .try_git(&[
-                "merge-tree",
-                "--write-tree",
-                "--name-only",
-                "--no-messages",
-                "HEAD",
-                branch,
-            ])
-            .await?;
-        match merge.exit_code {
-            Some(0) => {}
-            Some(1) => {
-                let files: Vec<_> = merge
-                    .stdout
-                    .lines()
-                    .skip(1)
-                    .filter(|l| !l.is_empty())
-                    .collect();
-                return refuse(format!(
-                    "it conflicts with newer commits on '{target}' in {}",
-                    files.join(", ")
-                ));
-            }
-            _ => {
-                return Err(GitError::Failed {
-                    command: "merge-tree".into(),
-                    message: merge.stderr.trim().into(),
-                });
-            }
-        }
-        let range = format!("HEAD...{branch}");
-        let incoming = self
+        let range = format!("HEAD...{incoming}");
+        let files = self
             .git(&["diff", "--name-only", "--no-renames", "-z", &range])
             .await?;
         let dirty = self.dirty_files().await?;
-        let overlap: Vec<_> = incoming
+        let overlap: Vec<_> = files
             .split('\0')
             .filter(|f| !f.is_empty() && dirty.iter().any(|d| d == f))
             .collect();
-        if !overlap.is_empty() {
-            return refuse(format!(
+        if overlap.is_empty() {
+            Ok(())
+        } else {
+            refuse(format!(
                 "you have uncommitted changes to {}",
                 overlap.join(", ")
-            ));
+            ))
         }
+    }
 
-        let merged = self
-            .git(&["merge", "--no-edit", "-m", message, branch])
-            .await;
-        if let Err(error) = merged {
-            // A hook may have stopped the merge half way. No merge was in
-            // progress before, so aborting only undoes our own.
-            if self
-                .try_git(&["rev-parse", "--quiet", "--verify", "MERGE_HEAD"])
-                .await?
-                .success()
-            {
-                self.git(&["merge", "--abort"]).await?;
-            }
-            return Err(error);
+    /// Moves the checked-out branch `target` from `from` to `commit`, which
+    /// must contain it. Refuses if the branch has moved in the meantime, so
+    /// exactly the commit that was checked arrives, or nothing does.
+    pub async fn fast_forward(&self, target: &str, from: &str, commit: &str) -> Result<()> {
+        self.ready_for(target, commit).await?;
+        if self.head().await? != from {
+            return Err(GitError::Refused(format!("'{target}' has just changed")));
         }
+        self.git(&["merge", "--ff-only", "--quiet", commit]).await?;
+        Ok(())
+    }
+
+    // ---- checkouts for checking ------------------------------------------
+
+    /// Creates a worktree without a branch, for running checks.
+    pub async fn add_checkout(&self, path: &Path, commit: &str) -> Result<Repo> {
+        self.git(&[
+            "worktree",
+            "add",
+            "--detach",
+            &path.to_string_lossy(),
+            commit,
+        ])
+        .await?;
+        Ok(Repo::at(path))
+    }
+
+    /// Makes the files of a checking worktree equal to `tree`. Ignored files,
+    /// such as installed dependencies and build caches, are kept.
+    ///
+    /// Only for worktrees made by [`add_checkout`](Self::add_checkout): files
+    /// left behind by earlier checks are deleted.
+    pub async fn show_tree(&self, tree: &str) -> Result<()> {
+        // Files are deleted below, so be certain of where this is.
+        if self.root.join(".git").is_dir() || !self.root.join(".git").exists() {
+            return Err(GitError::Refused(format!(
+                "{} is not a separate worktree",
+                self.root.display()
+            )));
+        }
+        self.git(&["read-tree", "--reset", "-u", tree]).await?;
+        let left = self
+            .git(&["ls-files", "--others", "--exclude-standard", "-z"])
+            .await?;
+        // Installed packages, in projects that forgot to ignore them.
+        let installed = |p: &str| p.split('/').any(|part| part == "node_modules");
+        for path in left.split('\0').filter(|p| !p.is_empty() && !installed(p)) {
+            let path = self.root.join(path);
+            // A repository created by a test is listed as one directory.
+            let removed = if path.is_dir() && !path.is_symlink() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            removed.map_err(|source| ProcessError::Io {
+                program: path.display().to_string(),
+                source,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Merges `branch` onto `target` in a checking worktree and returns the
+    /// resulting commit. The caller makes sure that it does not conflict.
+    pub async fn merge_here(&self, target: &str, branch: &str, message: &str) -> Result<String> {
+        self.show_tree(target).await?;
+        self.git(&["checkout", "--quiet", "--detach", target])
+            .await?;
+        self.git(&["merge", "--quiet", "--no-edit", "-m", message, branch])
+            .await?;
         self.head().await
+    }
+
+    /// The commit being merged into this worktree, if a merge is unfinished.
+    pub async fn merging(&self) -> Result<Option<String>> {
+        let done = self
+            .try_git(&["rev-parse", "--quiet", "--verify", "MERGE_HEAD^{commit}"])
+            .await?;
+        Ok(done.success().then(|| done.stdout.trim().to_string()))
+    }
+
+    /// Brings newer commits into a run's worktree, leaving conflict markers
+    /// for the next agent where they do not fit. Returns the files concerned.
+    pub async fn merge_into_worktree(&self, commit: &str) -> Result<Vec<String>> {
+        let conflicts = self.conflicts("HEAD", commit).await?;
+        let merged = self
+            .try_git(&["merge", "--quiet", "--no-commit", "--no-ff", commit])
+            .await?;
+        if !merged.success() && conflicts.is_empty() {
+            return Err(GitError::Failed {
+                command: "merge".into(),
+                message: merged.stderr.trim().into(),
+            });
+        }
+        Ok(conflicts)
+    }
+
+    /// Every file of a commit or tree, with its mode and object id.
+    pub async fn entries(&self, tree: &str) -> Result<BTreeMap<String, Entry>> {
+        let out = self.git(&["ls-tree", "-r", "-z", tree]).await?;
+        Ok(out
+            .split('\0')
+            .filter_map(|line| {
+                let (meta, path) = line.split_once('\t')?;
+                let mut fields = meta.split(' ');
+                let entry = Entry {
+                    mode: fields.next()?.into(),
+                    id: fields.nth(1)?.into(),
+                };
+                Some((path.to_string(), entry))
+            })
+            .collect())
+    }
+
+    /// Files in which a change left conflict markers behind.
+    pub async fn conflict_markers(&self, from: &str, to: &str) -> Result<Vec<String>> {
+        // Exits with an error code when it finds something. The staged content
+        // is compared if `to` is empty.
+        let versions = if to.is_empty() {
+            ["--cached", from]
+        } else {
+            [from, to]
+        };
+        let done = self
+            .try_git(&["diff", "--check", versions[0], versions[1]])
+            .await?;
+        let mut files: Vec<_> = done
+            .stdout
+            .lines()
+            .filter_map(|l| l.strip_suffix(": leftover conflict marker"))
+            .filter_map(|l| Some(l.rsplit_once(':')?.0.to_string()))
+            .collect();
+        files.dedup();
+        Ok(files)
+    }
+
+    /// Text of a stored file; bytes that are not UTF-8 are replaced.
+    pub async fn blob(&self, id: &str) -> Result<String> {
+        self.git(&["cat-file", "blob", id]).await
+    }
+
+    pub async fn write_blob(&self, text: &str) -> Result<String> {
+        let id = self
+            .git_with(&["hash-object", "-w", "--stdin"], Some(text), None)
+            .await?;
+        Ok(id.trim().to_string())
+    }
+
+    /// A tree equal to `tree` except for `edits`; `None` removes a file.
+    pub async fn edit_tree(
+        &self,
+        tree: &str,
+        edits: &BTreeMap<String, Option<Entry>>,
+    ) -> Result<String> {
+        let git_dir = PathBuf::from(self.line(&["rev-parse", "--absolute-git-dir"]).await?);
+        let index = git_dir.join("router-index");
+        self.git_with(&["read-tree", tree], None, Some(&index))
+            .await?;
+        // A removal is an entry with mode 0; the id only has to look like one.
+        let zero = "0".repeat(tree.len());
+        let mut lines = String::new();
+        for (path, entry) in edits {
+            match entry {
+                Some(e) => lines.push_str(&format!("{} {}\t{path}\0", e.mode, e.id)),
+                None => lines.push_str(&format!("0 {zero}\t{path}\0")),
+            }
+        }
+        self.git_with(
+            &["update-index", "-z", "--index-info"],
+            Some(&lines),
+            Some(&index),
+        )
+        .await?;
+        let new = self.git_with(&["write-tree"], None, Some(&index)).await?;
+        let _ = std::fs::remove_file(&index);
+        Ok(new.trim().to_string())
+    }
+
+    /// Deletes a worktree made by [`add_checkout`](Self::add_checkout).
+    pub async fn remove_checkout(&self, path: &Path) -> Result<()> {
+        if path.exists() {
+            self.git(&["worktree", "remove", "--force", &path.to_string_lossy()])
+                .await?;
+        }
+        Ok(())
     }
 
     /// Deletes a worktree created by [`add_worktree`](Self::add_worktree) and

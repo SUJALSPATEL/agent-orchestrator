@@ -1,5 +1,5 @@
 /** Presentation logic without React, so that it can be tested directly. */
-import type { Cost, Run, RunEvent, RunState } from "./types";
+import type { Cost, Run, RunEvent, RunState, Stage, Verification, VerificationStatus } from "./types";
 
 export type Tone = "good" | "bad" | "wait" | "live" | "quiet";
 
@@ -25,6 +25,27 @@ export function duration(ms: number | null): string {
 }
 
 export const dollars = (usd: number) => `$${usd.toFixed(usd > 0 && usd < 0.1 ? 4 : 2)}`;
+
+export function statusTone(value: VerificationStatus): Tone {
+  if (value === "passed" || value === "fixed") return "good";
+  return value === "failed" || value === "regression" || value === "compromised" ? "bad" : "wait";
+}
+
+/** Mirrors `Verification::needs_acknowledgement`; the server has the last word. */
+export function needsAcceptance(run: Pick<Run, "verification" | "combined">): boolean {
+  const open = (v: Verification | null | undefined) => !!v
+    && (["failed", "regression", "flaky", "inconclusive", "compromised"].includes(v.status) || v.concerns.some((c) => c.blocking));
+  return open(run.verification) || open(run.combined?.verification);
+}
+
+export const stageLabel: Record<Stage, string> = {
+  baseline: "before any change",
+  change: "with the change",
+  rerun: "second run",
+  original: "with the original tests",
+  combined: "with newer commits",
+  target: "target branch alone",
+};
 
 /** Never presents an estimate as a charge, or an unknown price as zero. */
 export function cost(value: Cost): string {

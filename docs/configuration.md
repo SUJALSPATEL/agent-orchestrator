@@ -61,6 +61,32 @@ commands = [["npm", "test"]]   # all must pass
 Without `commands`, tests of Rust, Go, Node and pytest projects are detected. With no checks
 at all, a run is clearly marked as unverified. `router init --project` writes this file.
 
+The commands are read from the commit a run starts from, not from what an agent leaves
+behind. They also run once before the first agent starts; `baseline = false` under `[verify]`
+turns that off for very slow suites, at the price of not knowing which failures are new.
+Checks run in a worktree of their own next to the agents' one, so expect a second copy of
+installed dependencies and build output until the run ends.
+
+The result is one of:
+
+| Result | Meaning |
+|---|---|
+| passed, fixed | Everything passes; `fixed` if something failed before |
+| pre-existing failures | Only what already failed still fails |
+| failed, regression | Something new fails; `regression` if it is known to have worked before |
+| flaky | The same check failed and then passed on the same code |
+| inconclusive | The checks ran, but do not settle whether the change is right |
+| compromised | It passes only with the edited tests or test configuration, or runs fewer tests |
+| unverified | There are no checks |
+
+After a flaky, inconclusive or compromised result, or if a change deletes or weakens tests or
+alters the test configuration, integrating needs `router approve <run> --accept-concerns`.
+
+Single tests are recognised in the output of cargo, go, pytest, unittest, `node --test`, Jest,
+Vitest, Mocha and TAP. Other tools are judged by exit code and error messages alone. Edits
+are recognised in the usual test folders and file names, and in the configuration of common
+runners; a helper script with an unusual name can escape this.
+
 ## Profiles
 
 ```toml

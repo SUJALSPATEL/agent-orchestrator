@@ -1,7 +1,7 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { api, useEvents, useResource } from "../api";
-import { cost, duration, isActive, isFinished, isStopped, parseDiff, phases, status, timeline, type DiffFile, type Entry } from "../logic";
-import type { Choice, Diff, Plan, Review, RunDetail, RunEvent, Step, TestResult } from "../types";
+import { cost, duration, isActive, isFinished, isStopped, needsAcceptance, parseDiff, phases, stageLabel, status, statusTone, timeline, type DiffFile, type Entry } from "../logic";
+import type { Choice, Diff, Plan, Review, RunDetail, RunEvent, Step, TestResult, Verification } from "../types";
 import { Action, Badge, Empty, Panel, Problem, RunStatus } from "../ui";
 
 function describe(event: RunEvent): { text: ReactNode; tone?: "good" | "bad" | "wait"; detail?: string[] } {
@@ -22,7 +22,11 @@ function describe(event: RunEvent): { text: ReactNode; tone?: "good" | "bad" | "
         tone: event.ok ? "good" : "bad",
         text: `${event.agent} ${event.ok ? "finished" : "failed"} after ${duration(event.duration_ms)}, ${cost(event.cost)}${event.error ? `: ${event.error}` : ""}`,
       };
-    case "test_started": return { text: <>Running <code>{event.command}</code></> };
+    case "test_started": return { text: <>Running <code>{event.command}</code> {stageLabel[event.stage]}</> };
+    case "verified": {
+      const tone = statusTone(event.status);
+      return { tone: tone === "good" || tone === "bad" ? tone : "wait", text: `Checks: ${event.status.replaceAll("_", " ")} - ${event.summary}`, detail: event.concerns };
+    }
     case "test_finished":
       return {
         tone: event.passed ? "good" : "bad",
@@ -80,12 +84,29 @@ function ReviewView({ review }: { review: Review }) {
   );
 }
 
+function VerificationView({ value }: { value: Verification }) {
+  const names = (title: string, items: string[]) =>
+    items.length > 0 && <><h3>{title}</h3><ul>{items.map((name) => <li key={name}><code>{name}</code></li>)}</ul></>;
+  return (
+    <div className="prose">
+      <p><Badge tone={statusTone(value.status)}>{value.status.replaceAll("_", " ")}</Badge> {value.summary}</p>
+      {value.concerns.length > 0 && <ul className="findings">{value.concerns.map((c, i) => (
+        <li key={i}><Badge tone={c.blocking ? "wait" : "quiet"}>{c.kind.replaceAll("_", " ")}</Badge><span>{c.path && <code>{c.path}</code>} {c.message}</span></li>
+      ))}</ul>}
+      {names("New failures", value.new_failures)}
+      {names("Failed before the change and still failing", value.remaining_failures)}
+      {names("Fixed", value.fixed)}
+      {names("Unreliable", value.flaky)}
+    </div>
+  );
+}
+
 function Tests({ tests }: { tests: TestResult[] }) {
   return (
     <ul className="tests">{tests.map((t, i) => (
       <li key={i}>
         <details open={!t.passed && i === tests.length - 1}>
-          <summary><Badge tone={t.passed ? "good" : "bad"}>{t.passed ? "passed" : t.timed_out ? "timed out" : `exit ${t.exit_code ?? "none"}`}</Badge> <code>{t.command}</code> <span className="meta">pass {t.attempt}, {duration(t.duration_ms)}</span></summary>
+          <summary><Badge tone={t.passed ? "good" : "bad"}>{t.passed ? "passed" : t.timed_out ? "timed out" : `exit ${t.exit_code ?? "none"}`}</Badge> <code>{t.command}</code> <span className="meta">{stageLabel[t.stage]}{t.attempt > 0 && `, pass ${t.attempt}`}, {duration(t.duration_ms)}</span></summary>
           <pre>{[t.stdout, t.stderr].map((s) => s.trim()).filter(Boolean).join("\n\n") || "No output."}</pre>
         </details>
       </li>
@@ -126,6 +147,7 @@ function Steps({ steps }: { steps: Step[] }) {
 function Decision({ detail, reload }: { detail: RunDetail; reload: () => void }) {
   const { run } = detail;
   const [comment, setComment] = useState("");
+  const [accepted, setAccepted] = useState(false);
   const post = (path: string, body?: Choice) => async () => {
     await api(`/runs/${run.id}/${path}`, "POST", body);
     setComment("");
@@ -133,15 +155,20 @@ function Decision({ detail, reload }: { detail: RunDetail; reload: () => void })
   };
   const planning = run.state === "awaiting_plan_approval";
   if (planning || run.state === "awaiting_final_approval") {
+    const doubtful = !planning && needsAcceptance(run);
     return (
       <Panel title={planning ? "Approve this plan?" : "Integrate this change?"}>
         {!planning && (
-          <p>{run.verified === true ? "All checks passed." : run.verified === false ? "Checks failed." : "Unverified: no checks were run."}{" "}
+          <p>{run.verified === true ? "All checks passed." : run.verification ? `Checks: ${run.verification.summary}.` : "Unverified: no checks were run."}{" "}
             Approving merges <code>{run.workspace?.branch}</code> into <code>{run.workspace?.target_branch ?? "a detached HEAD"}</code>.</p>
         )}
         <label>Instructions, if you want changes<textarea rows={2} value={comment} onChange={(e) => setComment(e.target.value)} /></label>
+        {doubtful && (
+          <label className="check"><input type="checkbox" checked={accepted} onChange={(e) => setAccepted(e.target.checked)} />{" "}
+            I have looked at the concerns under Checks and accept them</label>
+        )}
         <div className="actions">
-          <Action kind="primary" run={post("decision", { choice: "approve" })}>{planning ? "Approve plan" : "Approve and integrate"}</Action>
+          <Action kind="primary" disabled={doubtful && !accepted} run={post("decision", { choice: "approve", ...(doubtful ? { accept_concerns: true } : {}) })}>{planning ? "Approve plan" : "Approve and integrate"}</Action>
           <Action run={post("decision", { choice: "request_changes", comment })} disabled={!comment.trim()}>Request changes</Action>
           <Action kind="danger" run={post("decision", { choice: "reject", ...(comment ? { comment } : {}) })}>Reject</Action>
         </div>
@@ -175,7 +202,7 @@ export function RunPage({ id }: { id: string }) {
   const [events, setEvents] = useState<RunEvent[]>([]);
   const connected = useEvents(id, (batch) => {
     setEvents((old) => [...old, ...batch]);
-    if (batch.some((e) => ["state_changed", "agent_finished", "test_finished", "reviewed"].includes(e.type))) detail.reload();
+    if (batch.some((e) => ["state_changed", "agent_finished", "test_finished", "verified", "reviewed"].includes(e.type))) detail.reload();
   });
   const run = detail.data?.run;
   // The diff only changes when the run moves on.
@@ -199,7 +226,13 @@ export function RunPage({ id }: { id: string }) {
       {run.answer && <Panel title="Answer"><pre className="answer">{run.answer}</pre></Panel>}
       {run.review && <Panel title="Review"><ReviewView review={run.review} /></Panel>}
       {files.length > 0 && <Panel title={`Changes in ${files.length} file${files.length === 1 ? "" : "s"}`}>{files.map((f) => <FileDiff key={f.path} file={f} />)}</Panel>}
-      {detail.data.tests.length > 0 && <Panel title="Checks"><Tests tests={detail.data.tests} /></Panel>}
+      {detail.data.tests.length > 0 && (
+        <Panel title="Checks">
+          {run.verification && <VerificationView value={run.verification} />}
+          {run.combined && <><h3>Together with newer commits of the target branch</h3><VerificationView value={run.combined.verification} /></>}
+          <Tests tests={detail.data.tests} />
+        </Panel>
+      )}
       {run.plan && <Panel title="Plan"><PlanView plan={run.plan} /></Panel>}
       {detail.data.steps.length > 0 && <Panel title="Agents"><Steps steps={detail.data.steps} /></Panel>}
       <Panel title="Activity" action={<span className="meta">{isFinished(run.state) ? "Finished" : connected ? "Live" : "Reconnecting..."}</span>}>

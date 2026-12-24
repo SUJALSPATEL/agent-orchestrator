@@ -24,7 +24,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// A lease not renewed for this long belongs to a dead process.
 pub const LEASE_EXPIRY: Duration = Duration::from_secs(20);
@@ -128,6 +128,11 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
             sqlx::raw_sql("PRAGMA user_version = 1")
+                .execute(&mut *tx)
+                .await?;
+        }
+        if version < 2 {
+            sqlx::raw_sql(include_str!("schema_v2.sql"))
                 .execute(&mut *tx)
                 .await?;
         }

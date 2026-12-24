@@ -4,6 +4,7 @@ use crate::{
     domain::{Assessment, Role},
     handoff::{Plan, Review},
     state::RunState,
+    verification::{TestPlan, Verification},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -44,11 +45,13 @@ impl RunRequest {
     }
 }
 
-/// Where the isolated work happens. Fixed once created.
+/// Where the isolated work happens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceInfo {
     pub worktree: PathBuf,
     pub branch: String,
+    /// Start of the change. Moves only when newer commits of the target branch
+    /// are brought into the worktree.
     pub base_commit: String,
     /// Branch checked out in the user's repository when the run began; the
     /// only place its changes may be integrated. `None` for a detached HEAD.
@@ -62,6 +65,18 @@ pub enum RepairCause {
     Tests,
     Review,
     Human { comment: String },
+}
+
+/// The change merged with commits that reached the target branch after the run
+/// began. Covers exactly these two versions and no others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Combined {
+    /// Tree of the change by itself.
+    pub source_tree: String,
+    pub target_commit: String,
+    /// The merge, which is not on any branch yet.
+    pub commit: String,
+    pub verification: Verification,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +116,14 @@ pub struct RunRecord {
     /// Tree hash that `verified` refers to; approval of anything else is refused.
     #[serde(default)]
     pub verified_tree: Option<String>,
+    /// The checks as they were before any agent started.
+    #[serde(default)]
+    pub test_plan: Option<TestPlan>,
+    /// What the checks prove about `verified_tree`.
+    #[serde(default)]
+    pub verification: Option<Verification>,
+    #[serde(default)]
+    pub combined: Option<Combined>,
     #[serde(default)]
     pub review: Option<Review>,
     /// Agents that have written code in this run, for reviewer independence.
@@ -138,6 +161,9 @@ impl RunRecord {
             test_attempt: 0,
             verified: None,
             verified_tree: None,
+            test_plan: None,
+            verification: None,
+            combined: None,
             review: None,
             authors: Vec::new(),
             handoff_file: None,
@@ -145,6 +171,25 @@ impl RunRecord {
             integrated_commit: None,
             error: None,
         }
+    }
+
+    /// The checked merge with `target`, if it still applies.
+    pub fn combined_with(&self, target: &str) -> Option<&Combined> {
+        self.combined.as_ref().filter(|c| {
+            c.target_commit == target && self.verified_tree.as_ref() == Some(&c.source_tree)
+        })
+    }
+
+    /// Why an approval has to say that it accepts the open concerns.
+    pub fn open_concerns(&self) -> Option<String> {
+        let combined = self.combined.as_ref().map(|c| &c.verification);
+        let found: Vec<_> = [self.verification.as_ref(), combined]
+            .into_iter()
+            .flatten()
+            .filter(|v| v.needs_acknowledgement())
+            .map(Verification::describe)
+            .collect();
+        (!found.is_empty()).then(|| found.join("\n"))
     }
 
     pub fn short_id(&self) -> String {

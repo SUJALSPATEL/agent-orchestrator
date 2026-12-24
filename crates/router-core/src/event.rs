@@ -6,6 +6,7 @@ use crate::{
     handoff::Verdict,
     state::RunState,
     usage::{Cost, Usage},
+    verification::{Stage, Status},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -77,14 +78,24 @@ pub enum EventKind {
         error: Option<String>,
     },
     TestStarted {
+        #[serde(default)]
+        stage: Stage,
         command: String,
     },
     TestFinished {
+        #[serde(default)]
+        stage: Stage,
         command: String,
         passed: bool,
         exit_code: Option<i32>,
         timed_out: bool,
         duration_ms: u64,
+    },
+    /// What the checks prove, compared with the state before the change.
+    Verified {
+        status: Status,
+        summary: String,
+        concerns: Vec<String>,
     },
     Reviewed {
         verdict: Verdict,

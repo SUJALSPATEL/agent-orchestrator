@@ -1567,6 +1567,7 @@ dependencies = [
 name = "router-workspace"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "process-wrap",
  "router-core",
  "serde",
@@ -1575,6 +1576,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "toml",
  "tracing",
 ]
 
