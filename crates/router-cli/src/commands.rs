@@ -83,7 +83,7 @@ pub async fn execute(cli: Cli) -> Outcome {
         Command::Config { action } => s.config(action.unwrap_or(ConfigAction::Show)).await,
         Command::Doctor => {
             let checks = s.app.doctor(&s.directory).await;
-            s.show(&checks, || render::checks(&checks))?;
+            let _ = s.show(&checks, || render::checks(&checks))?;
             let healthy = checks.iter().all(|c| c.status != Status::Problem);
             Ok(if healthy {
                 ExitCode::SUCCESS
