@@ -37,7 +37,8 @@ impl History {
     /// lucky or unlucky series from counting as much as a long record.
     fn points(&self) -> Option<f64> {
         let (good, all) = (f64::from(self.successes), f64::from(self.samples));
-        (self.samples >= MIN_SAMPLES).then(|| ((good + 2.0) / (all + 4.0) - 0.5) * 10.0)
+        let points = ((good + 2.0) / (all + 4.0) - 0.5) * 10.0;
+        (self.samples >= MIN_SAMPLES).then_some(points)
     }
 }
 
