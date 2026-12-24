@@ -30,8 +30,20 @@ jobs:
       - run: npm run build
         working-directory: dashboard
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - name: cargo clippy
+        shell: bash
+        # Shows each problem on the commit, not only in the log.
+        run: |
+          set -o pipefail
+          cargo clippy --workspace --all-targets --locked --keep-going --message-format short -- -D warnings 2>&1 |
+            tee clippy.txt || { grep -E ': (error|warning)|^error' clippy.txt | sort -u | head -9 | sed 's/^/::error::/'; exit 1; }
+      - name: cargo test
+        if: success() || failure()
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked --no-fail-fast 2>&1 |
+            tee test.txt || { grep -E 'panicked at|FAILED|^error' -A2 test.txt | head -27 | paste -sd'~' | sed 's/~/%0A/g; s/^/::error::/'; exit 1; }
 
   node:
     strategy:
