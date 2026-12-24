@@ -9,13 +9,17 @@ import argparse
 import json
 import os
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
+import uuid
 from collections import defaultdict
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -87,12 +91,35 @@ def create_repository(source: Path, target: Path) -> None:
             raise RuntimeError(f"git {args[0]} failed: {done.stderr.strip()}")
 
 
+@contextmanager
+def scratch_directory() -> Iterator[Path]:
+    """Like `TemporaryDirectory`, but with ordinary inherited permissions.
+
+    On Windows Python restricts temporary directories to the owner of each file.
+    Codex runs commands as a separate user there, so files it creates would not
+    be readable by anyone else.
+    """
+    path = Path(tempfile.gettempdir()) / f"router-bench-{uuid.uuid4().hex[:12]}"
+    path.mkdir()
+    try:
+        yield path
+    finally:
+        # Windows may still hold a file of a just finished agent.
+        shutil.rmtree(path, onexc=_make_writable_and_retry)
+
+
+def _make_writable_and_retry(remove: Callable[[str], object], path: str, _: Exception) -> None:
+    # Git marks its objects read-only, which Windows refuses to delete.
+    with suppress(OSError):
+        os.chmod(path, stat.S_IWRITE)
+        remove(path)
+
+
 def attempt(router: str, folder: Path, task: Task, variant: Variant, timeout: float) -> Attempt:
-    # Windows may still hold a file of a just finished agent.
-    with tempfile.TemporaryDirectory(prefix="router-bench-", ignore_cleanup_errors=True) as temp:
-        repo = Path(temp) / "repo"
+    with scratch_directory() as temp:
+        repo = temp / "repo"
         create_repository(folder / task.name / "repo", repo)
-        env = {**os.environ, "ROUTER_DATA_DIR": str(Path(temp) / "data")}
+        env = {**os.environ, "ROUTER_DATA_DIR": str(temp / "data")}
         started = time.monotonic()
         args = [router, "--json", "run", task.prompt, f"--{variant.kind}", variant.name]
         result = Attempt(

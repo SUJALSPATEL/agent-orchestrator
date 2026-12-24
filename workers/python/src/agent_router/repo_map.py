@@ -96,7 +96,9 @@ class RepoMap(Agent):
                 files[path] = await asyncio.to_thread(self._definitions, root, path)
         text = render(params.prompt, files, len(paths))
         context.text(text)
-        return Outcome(text=text, usage=Usage(input_tokens=0, output_tokens=0))
+        return Outcome(
+            text=text, usage=Usage(input_tokens=0, output_tokens=0), estimated_cost_usd=0.0
+        )
 
     @staticmethod
     def _definitions(root: Path, path: str) -> list[str]:
