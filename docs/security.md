@@ -45,7 +45,9 @@ more than full-disk encryption (BitLocker, FileVault, LUKS), which covers your r
 too and is what we recommend.
 
 `[history]` limits how long things are kept, `router prune` deletes old runs, `router clean`
-removes worktrees, and deleting the data directory removes everything.
+removes worktrees, and deleting the data directory removes
+everything. Before a new version upgrades the database, it leaves a copy beside it
+(`router.db.schema-N.bak`), which pruning does not touch: delete it when you no longer need it.
 
 ## GitHub
 

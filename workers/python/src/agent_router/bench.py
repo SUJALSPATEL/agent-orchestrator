@@ -173,8 +173,10 @@ max_review_repairs = 0
 """
 
 
-def configuration_file(router: str) -> Path:
-    shown = command([router, "config", "path"], Path.cwd()).stdout
+def configuration_file(router: str, env: dict[str, str]) -> Path:
+    """`env` names a temporary data directory: every command of the router opens,
+    and if necessary upgrades, its database, which must not be the user's."""
+    shown = command([router, "config", "path"], Path.cwd(), env).stdout
     prefix = "Configuration: "
     for line in shown.splitlines():
         if line.startswith(prefix):
@@ -191,7 +193,7 @@ def prepare(router: str, task: Task, variant: Variant, temp: Path) -> tuple[list
     env = {**os.environ, "ROUTER_DATA_DIR": str(temp / "data")}
     direct = variant.kind == "direct"
     if direct or task.visible:
-        own = configuration_file(router)
+        own = configuration_file(router, env)
         text = own.read_text("utf-8") if own.is_file() else ""
         if task.visible:
             text = re.sub(r"(?ms)^\[verify\].*?(?=^\[|\Z)", "", text)

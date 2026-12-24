@@ -283,6 +283,18 @@ async fn an_older_database_is_upgraded_without_losing_results() {
         assert_eq!((tests.len(), tests[0].stage), (1, Default::default()));
         store.close().await;
     }
+    // The state before the upgrade, once, and usable by the older version.
+    let files = std::fs::read_dir(dir.path()).unwrap();
+    let names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
+    let backups: Vec<_> = names.filter(|n| n.contains(".bak")).collect();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    assert!(backups[0].ends_with(".schema-1.bak"));
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join(&backups[0]));
+    let backup = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    let count = |sql: &'static str| sqlx::query_scalar::<_, i64>(sql).fetch_one(&backup);
+    assert_eq!(count("PRAGMA user_version").await.unwrap(), 1);
+    assert_eq!(count("SELECT count(*) FROM runs").await.unwrap(), 1);
+    backup.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

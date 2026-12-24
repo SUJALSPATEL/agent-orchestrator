@@ -100,7 +100,12 @@ def test_only_comparable_results_are_reported_together(tmp_path):
 def test_a_variant_gets_its_own_configuration(tmp_path, monkeypatch):
     own = tmp_path / "own.toml"
     own.write_text('[verify]\ncommands = [["x"]]\n[agents.a]\nenabled = true\n')
-    monkeypatch.setattr(bench, "configuration_file", lambda _: own)
+
+    def router(args, cwd, env=None, timeout=120):
+        assert env["ROUTER_DATA_DIR"] == str(tmp_path / "data"), "not the user's database"
+        return subprocess.CompletedProcess(args, 0, f"Configuration: {own}\n", "")
+
+    monkeypatch.setattr(bench, "command", router)
     task = bench.Task(name="t", prompt="p", check=["c"], visible=[["{python}", "-m", "unittest"]])
     options, env = bench.prepare("router", task, bench.Variant.parse("direct:a"), tmp_path)
     assert options == ["--profile", "bench-direct", "--agent", "a"]

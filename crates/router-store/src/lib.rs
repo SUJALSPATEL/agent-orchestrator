@@ -112,8 +112,33 @@ impl Store {
             pool,
             redactor: Arc::new(redactor),
         };
+        store.back_up(path).await?;
         store.migrate().await?;
         Ok(store)
+    }
+
+    /// Keeps a copy of a database that is about to be upgraded, since older
+    /// versions of this program cannot open it afterwards.
+    async fn back_up(&self, path: &Path) -> Result<()> {
+        let version: i64 = sqlx::query("PRAGMA user_version")
+            .fetch_one(&self.pool)
+            .await?
+            .try_get(0)?;
+        if version == 0 || version >= SCHEMA_VERSION {
+            return Ok(());
+        }
+        let name = format!("{}.schema-{version}.bak", path.display());
+        if Path::new(&name).exists() {
+            return Ok(());
+        }
+        // Complete under its final name, or not there at all.
+        let unfinished = format!("{name}.{}", Uuid::new_v4().simple());
+        sqlx::query("VACUUM INTO ?")
+            .bind(&unfinished)
+            .execute(&self.pool)
+            .await?;
+        std::fs::rename(&unfinished, &name).map_err(sqlx::Error::Io)?;
+        Ok(())
     }
 
     async fn migrate(&self) -> Result<()> {
