@@ -40,6 +40,16 @@ pass_env = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]
 cost_tier = "subscription"
 strength = 3
 
+# Google's terms for driving a consumer subscription from other tools are
+# disputed; read docs/agents.md before enabling this one.
+[agents.antigravity]
+adapter = "acp"
+command = "agy"
+args = ["acp"]
+pass_env = ["GEMINI_API_KEY"]
+cost_tier = "subscription"
+strength = 3
+
 [agents.freebuff]
 adapter = "manual"
 cost_tier = "free"

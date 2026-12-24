@@ -128,7 +128,7 @@ fn mistakes_are_explained() {
         world
             .router(&["init", "--enable", "gpt"])
             .1
-            .contains("available: claude")
+            .contains("available: antigravity, claude")
     );
     assert!(
         world
