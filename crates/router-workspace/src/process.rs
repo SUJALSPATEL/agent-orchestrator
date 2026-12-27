@@ -209,7 +209,8 @@ async fn tail(
         return String::new();
     };
     let (mut kept, mut dropped) = (VecDeque::<u8>::new(), 0usize);
-    let mut buffer = [0u8; 8192];
+    // On the heap: it would be part of every future that runs a process.
+    let mut buffer = vec![0u8; 8192];
     loop {
         let read = tokio::select! {
             read = stream.read(&mut buffer) => read,
