@@ -57,7 +57,8 @@ uv run router-bench run suites/history replay:solution replay:nothing --sources 
 uv run router-bench run suites/history direct:claude direct:codex profile:economy \
   profile:balanced profile:claude-led --task exact_numbers --sources ~/projects \
   --output results.jsonl
-uv run router-bench report results.jsonl
+uv run router-bench report results.jsonl              # each invocation by itself
+uv run router-bench report results.jsonl --together   # added up, if they are comparable
 ```
 
 | Variant | Meaning |
@@ -77,22 +78,59 @@ uv run router-bench report results.jsonl
 
 ### What is measured
 
-- *Correct*: the hidden checks pass. Cost, sessions and tokens are per correct result, so
-  failed attempts make the others more expensive.
-- *Wrong but vouched for*: the router's own checks accepted a result that is wrong.
-- *Correct without help*: right, and the router had no doubt that a person has to decide on.
-  A right change that edits tests which stated the old behaviour is not among these, because
-  the router asks about it.
-- *Subscriptions*: how much of each window was used up from before to after an attempt, if the
-  provider says so. Whatever else uses the account at that time is included, small
-  tasks may not show, and Claude's windows are only known once an attempt with Claude has
-  reported them. Do not work with the same accounts meanwhile.
+An *accepted change* needs all of the following. None of them makes up for another, and what
+is not known counts as missing:
+
+| Field of a record | Question |
+|---|---|
+| `agent_reported_success` | Did the last session that changed files end without an error? |
+| `hidden_tests_pass` | Do the hidden checks accept the result? `null`: they were not run |
+| `original_tests_pass` | Does what passed before still pass, by the tests from before the change? |
+| `regressed` | Does something that worked no longer work? |
+| `integrity` | Was the change judged by unaltered checks: `intact`, `altered` or `unknown`? |
+| `verification` | The router's conclusion from the checks that it could see |
+| `approval` | `automatic`: approved by the benchmark, because the router had no doubts. `refused`: a person would have to decide, or it could not be integrated |
+| `human_approved` | Always `null`, because nobody is asked; for your own judgement later |
+| `integrated` | Did the change arrive in the repository? |
+
+A right change that edits tests which stated the old behaviour passes the hidden tests and is
+not accepted, because the router asks a person about it.
+
+*Wrong but vouched for* counts results that the router's checks accepted and the hidden ones
+did not.
+
+### What it costs
+
+- `usage` has one entry for each session with its agent, provider, model, tokens and cost. The
+  totals of a record are sums of these. A continued session has several entries that share a
+  `session_id`; each states only what was added.
+- Input tokens include `cached_tokens`, which cost less. Output tokens are separate.
+- *Charged* is what a provider stated. *Estimated* is a price list applied to the tokens, by
+  the agent or by you: with a subscription nobody charges it. Sessions without a price are
+  counted and named; they are not free.
+- Subscription windows are read before and after an attempt. The difference includes whatever
+  else used the account at that time and cannot be divided among sessions, and Codex
+  rounds to whole percents. *Unknown* means that there were not two readings of one window:
+  Claude states its windows only during a session.
 - The time a person spends reading and deciding is not measured. Note it yourself.
 
+### Records
+
+With `--output`, records are only ever appended. Each invocation starts with its conditions,
+among them a hash of the router program, and has a `benchmark_id` that its attempts repeat;
+`run_id` is the router's run. The changes and all results of the checks are kept next to the
+file, in `results-evidence/<attempt_id>/`. They contain your code.
+
+Records of the first version have no `format` field and stay readable. They did not record
+sessions, cached tokens, or most of the questions above, which are shown as unknown. Zero
+costs in them are taken for unknown, and one invocation is told from the next by the lines
+with conditions. Their verdict `inconclusive` can be wrong: that version took a test that
+Vitest had not mentioned for one that failed.
+
 The report says when the results are too few to tell variants apart, which is the normal case
-below some dozens of attempts, and refuses to combine results from different suites, versions
-or systems. A single run per task proves nothing about savings; use `--repeat` for the tasks
-that matter. No results are published here, because none have been collected yet.
+below some dozens of attempts, and refuses to add up results from different suites, router
+builds or systems. A single run per task proves nothing about savings; use `--repeat` for the
+tasks that matter. No results are published here: one task tried once is not one.
 
 ### Your own history
 

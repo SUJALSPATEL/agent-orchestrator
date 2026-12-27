@@ -17,3 +17,7 @@ __pycache__/
 *.db-wal
 *.log
 /.router/local/
+
+# Results of your own benchmarks, and the changes they are about
+/workers/python/results*.jsonl
+/workers/python/*-evidence/
