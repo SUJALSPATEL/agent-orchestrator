@@ -14,6 +14,7 @@ pub mod permission;
 pub mod redact;
 pub mod routing;
 pub mod run;
+pub mod rust_tests;
 pub mod state;
 pub mod testing;
 pub mod usage;

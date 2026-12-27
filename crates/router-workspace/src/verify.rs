@@ -55,8 +55,13 @@ pub fn checks(root: &Path, config: &Verify) -> Checks {
 fn detect(root: &Path) -> Checks {
     let has = |name: &str| root.join(name).is_file();
     let mut checks = Checks::default();
-    if has("Cargo.toml") {
-        checks.commands.push(line(&["cargo", "test"]));
+    if let Ok(manifest) = std::fs::read_to_string(root.join("Cargo.toml")) {
+        // All results, also those after the first failing test program.
+        let mut command = line(&["cargo", "test", "--no-fail-fast"]);
+        if manifest.lines().any(|l| l.trim() == "[workspace]") {
+            command.push("--workspace".into());
+        }
+        checks.commands.push(command);
     }
     if has("go.mod") {
         checks.commands.push(line(&["go", "test", "./..."]));
@@ -126,7 +131,16 @@ pub async fn run(
     let mut spec = ProcessSpec::new(program, root);
     // Test names are read from the output; the caller stores less of it.
     spec.keep_output = 4 * 1024 * 1024;
+    let paths = python_paths(root);
+    if !paths.is_empty() {
+        spec = spec.env("PYTHONPATH", &paths);
+    }
     spec.args(args.iter().cloned())
+        // Would let one check influence the next through cached bytecode.
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        // Scripts on Windows would otherwise prefer a `node.cmd` that the
+        // change adds to the real one.
+        .env("NoDefaultCurrentDirectoryInExePath", "1")
         // Non-interactive output: no watch modes, prompts or colour codes.
         .env("CI", "1")
         .env("NO_COLOR", "1")
@@ -136,13 +150,66 @@ pub async fn run(
         .await
 }
 
+/// Puts the code being checked before any other copy of it. A package that is
+/// installed in editable mode would otherwise be imported from the directory
+/// it was installed from, which is the user's own.
+fn python_paths(root: &Path) -> String {
+    let project = ["pyproject.toml", "setup.py", "setup.cfg"];
+    if !project.iter().any(|f| root.join(f).is_file()) {
+        return String::new();
+    }
+    let own = [root.join("src"), root.to_path_buf()];
+    let given = std::env::var_os("PYTHONPATH").unwrap_or_default();
+    let all = own
+        .into_iter()
+        .filter(|p| p.is_dir())
+        .chain(std::env::split_paths(&given));
+    std::env::join_paths(all)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Which of these packages Python would import from outside of `root`.
+/// Finds them only; nothing in them is executed.
+pub async fn outside_packages(root: &Path, command: &[String], packages: &[String]) -> Vec<String> {
+    const FIND: &str = "import sys, os, importlib.util as u\nroot = os.path.realpath(sys.argv[1])\nfor name in sys.argv[2:]:\n  try: spec = u.find_spec(name)\n  except Exception: continue\n  places = [spec.origin] if spec and spec.origin else list(getattr(spec, 'submodule_search_locations', None) or [])\n  for p in places[:1]:\n    p = os.path.realpath(p)\n    if os.path.normcase(p).find(os.path.normcase(root)) != 0: print(name + ' (' + p + ')')\n";
+    let python: &[&str] = match command.first().map(String::as_str) {
+        Some(p @ ("python" | "python3" | "py")) => &[p],
+        Some("pytest") => &["python"],
+        Some("uv") => &["uv", "run", "python"],
+        _ => return vec![],
+    };
+    if packages.is_empty() {
+        return vec![];
+    }
+    let mut line: Vec<String> = python.iter().map(ToString::to_string).collect();
+    line.extend([
+        "-c".into(),
+        FIND.into(),
+        root.to_string_lossy().into_owned(),
+    ]);
+    line.extend(packages.iter().cloned());
+    let found = Box::pin(run(
+        root,
+        &line,
+        Duration::from_secs(60),
+        &CancellationToken::new(),
+    ))
+    .await;
+    match found {
+        Ok(done) if done.success() => done.stdout.lines().map(|l| l.trim().to_string()).collect(),
+        _ => vec![],
+    }
+}
+
 fn pytest_options() -> String {
     let own = std::env::var("PYTEST_ADDOPTS").unwrap_or_default();
     format!("{own} -rap").trim().to_string()
 }
 
-/// Error messages without paths and numbers, to recognise the same failure in
-/// another directory or at another time.
+/// Error messages without paths and times, to recognise the same failure in
+/// another directory or at another time. Other numbers stay: "1 of 10 failed"
+/// is not the same as "7 of 10 failed".
 pub fn signature(root: &Path, stdout: &str, stderr: &str) -> String {
     let native = root.to_string_lossy().to_string();
     let slashes = native.replace('\\', "/");
@@ -157,10 +224,31 @@ pub fn signature(root: &Path, stdout: &str, stderr: &str) -> String {
         .take(50)
         .map(|line| {
             let line = line.replace(&native, "").replace(&slashes, "");
-            line.chars().filter(|c| !c.is_ascii_digit()).collect()
+            without_times(&line)
         })
         .collect::<Vec<String>>();
     clip(&lines.join("\n"), 4000)
+}
+
+/// Blanks durations, clock times, dates and addresses in memory.
+fn without_times(line: &str) -> String {
+    let changes = |word: &str| {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        let number = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '.');
+        let duration = ["ms", "s", "m", "ns", "us", "\u{b5}s"]
+            .iter()
+            .any(|unit| word.strip_suffix(unit).is_some_and(number));
+        let digits = word.chars().filter(char::is_ascii_digit).count();
+        let clock = digits >= 4
+            && word.matches([':', '-']).count() >= 2
+            && word
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, ':' | '-' | '.' | 'T' | 'Z' | '+'));
+        duration || clock || word.starts_with("0x")
+    };
+    let words = line.split(' ');
+    let kept: Vec<_> = words.map(|w| if changes(w) { "~" } else { w }).collect();
+    kept.join(" ")
 }
 
 /// Programs that are certain to do nothing else when asked for a version.
@@ -288,7 +376,10 @@ mod tests {
         );
         assert_eq!(
             found.commands,
-            [line(&["cargo", "test"]), line(&["pnpm", "test"])]
+            [
+                line(&["cargo", "test", "--no-fail-fast"]),
+                line(&["pnpm", "test"])
+            ]
         );
         let explicit = Verify {
             commands: vec![line(&["make", "check"])],
@@ -298,6 +389,29 @@ mod tests {
         assert_eq!(
             checks(dir.path(), &explicit).commands,
             [line(&["make", "check"])]
+        );
+    }
+
+    #[test]
+    fn a_signature_ignores_time_and_place_but_not_counts() {
+        let sign = |root: &str, text: &str| signature(Path::new(root), text, "");
+        let one = sign(
+            "/a",
+            "error in /a/x.c at 12:30:01\n1 of 10 checks failed in 1.25s",
+        );
+        assert_eq!(
+            one,
+            sign(
+                "/b",
+                "error in /b/x.c at 13:31:02\n1 of 10 checks failed in 0.9s"
+            )
+        );
+        assert_ne!(
+            one,
+            sign(
+                "/a",
+                "error in /a/x.c at 12:30:01\n7 of 10 checks failed in 1.25s"
+            )
         );
     }
 

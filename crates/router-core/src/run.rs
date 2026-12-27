@@ -166,6 +166,9 @@ pub struct RunRecord {
     pub verification: Option<Verification>,
     #[serde(default)]
     pub combined: Option<Combined>,
+    /// An agent changed the settings or hooks of the `.git` it was given.
+    #[serde(default)]
+    pub metadata_changed: bool,
     #[serde(default)]
     pub review: Option<Review>,
     /// Agents that have written code in this run, for reviewer independence.
@@ -213,6 +216,7 @@ impl RunRecord {
             test_plan: None,
             verification: None,
             combined: None,
+            metadata_changed: false,
             review: None,
             authors: Vec::new(),
             handoff_file: None,

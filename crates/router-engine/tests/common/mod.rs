@@ -5,7 +5,11 @@
 use async_trait::async_trait;
 use router_agents::*;
 use router_core::{
-    Capabilities, Config, Cost, Role, config::Adapter, redact::Redactor, run::RunRequest,
+    Capabilities, Config, Cost, Role, RunRecord, RunState,
+    config::Adapter,
+    redact::Redactor,
+    run::RunRequest,
+    verification::{ConcernKind, Status},
 };
 use router_engine::{Choice, Engine};
 use router_store::Store;
@@ -231,4 +235,51 @@ pub async fn decide(engine: &Engine, id: uuid::Uuid, choice: Choice) -> router_c
         .drive(execution, CancellationToken::new())
         .await
         .unwrap()
+}
+
+/// Finds the checks itself, and leaves everything else to the test.
+pub const PROFILE: &str = "[verify]\nautodetect = true\nbaseline = true\n[profiles.test]\nplan = \"never\"\nreview = \"never\"\nmax_repairs = 0\n";
+
+/// An agent that writes these files, or deletes those without content.
+pub fn edits(files: &'static [(&'static str, &'static str)]) -> Arc<Scripted> {
+    Arc::new(scripted(move |task, _| {
+        for (name, text) in files {
+            let path = task.cwd.join(name);
+            if text.is_empty() {
+                std::fs::remove_file(path).unwrap();
+            } else {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+        }
+        Ok("All tests pass!".into())
+    }))
+}
+
+pub async fn change(world: &World, files: &'static [(&'static str, &'static str)]) -> RunRecord {
+    let engine = world.engine(vec![edits(files)], PROFILE);
+    world.run(&engine, world.request("Add pagination")).await
+}
+
+pub fn status(run: &RunRecord) -> Status {
+    let found = run.verification.as_ref();
+    found.unwrap_or_else(|| panic!("{:?}", run.error)).status
+}
+
+pub fn concerns(run: &RunRecord) -> Vec<ConcernKind> {
+    let found = &run.verification.as_ref().unwrap().concerns;
+    found.iter().map(|c| c.kind).collect()
+}
+
+/// The change must not be integrated by an ordinary approval.
+pub async fn needs_acceptance(world: &World, run: &RunRecord) {
+    assert_eq!(
+        run.state,
+        RunState::AwaitingFinalApproval,
+        "{:?}",
+        run.error
+    );
+    let engine = world.engine(vec![edits(&[])], PROFILE);
+    let refused = engine.decide(run.id, Choice::Approve).await.unwrap_err();
+    assert!(refused.to_string().contains("explicitly"), "{refused}");
 }

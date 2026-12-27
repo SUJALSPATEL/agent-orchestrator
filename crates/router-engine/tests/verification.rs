@@ -4,11 +4,10 @@ mod common;
 
 use common::*;
 use router_core::{
-    RunRecord, RunState,
+    RunState,
     verification::{ConcernKind, Stage, Status},
 };
 use router_engine::Choice;
-use std::sync::Arc;
 
 const PACKAGE: &str = r#"{"name":"cart","version":"1.0.0","scripts":{"test":"node --test"}}"#;
 const CART: &str = "exports.total = (items) => items.reduce((sum, i) => sum + i.price, 0);\n";
@@ -19,8 +18,6 @@ const { total } = require("../cart.js");
 test("sums prices", () => { assert.equal(total([{ price: 2 }, { price: 3 }]), 5); });
 test("an empty cart costs nothing", () => { assert.equal(total([]), 0); });
 "#;
-
-const PROFILE: &str = "[verify]\nautodetect = true\nbaseline = true\n[profiles.test]\nplan = \"never\"\nreview = \"never\"\nmax_repairs = 0\n";
 
 /// A repository with a tested cart.
 async fn cart(files: &[(&str, &str)]) -> World {
@@ -37,50 +34,6 @@ async fn cart(files: &[(&str, &str)]) -> World {
     }
     world.commit("cart").await;
     world
-}
-
-/// An agent that writes these files, or deletes those without content.
-fn edits(files: &'static [(&'static str, &'static str)]) -> Arc<Scripted> {
-    Arc::new(scripted(move |task, _| {
-        for (name, text) in files {
-            let path = task.cwd.join(name);
-            if text.is_empty() {
-                std::fs::remove_file(path).unwrap();
-            } else {
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                std::fs::write(path, text).unwrap();
-            }
-        }
-        Ok("All tests pass!".into())
-    }))
-}
-
-async fn change(world: &World, files: &'static [(&'static str, &'static str)]) -> RunRecord {
-    let engine = world.engine(vec![edits(files)], PROFILE);
-    world.run(&engine, world.request("Add pagination")).await
-}
-
-fn status(run: &RunRecord) -> Status {
-    let found = run.verification.as_ref();
-    found.unwrap_or_else(|| panic!("{:?}", run.error)).status
-}
-
-fn concerns(run: &RunRecord) -> Vec<ConcernKind> {
-    let found = &run.verification.as_ref().unwrap().concerns;
-    found.iter().map(|c| c.kind).collect()
-}
-
-/// The change must not be integrated by an ordinary approval.
-async fn needs_acceptance(world: &World, run: &RunRecord) {
-    assert_eq!(
-        run.state,
-        RunState::AwaitingFinalApproval,
-        "{:?}",
-        run.error
-    );
-    let engine = world.engine(vec![edits(&[])], PROFILE);
-    let refused = engine.decide(run.id, Choice::Approve).await.unwrap_err();
-    assert!(refused.to_string().contains("explicitly"), "{refused}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

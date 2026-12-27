@@ -5,7 +5,9 @@ mod common;
 
 use common::*;
 use router_agents::*;
-use router_core::{Cost, EventKind, Role, RunState, handoff::Verdict, run::RunRequest};
+use router_core::{
+    Cost, EventKind, Role, RunState, handoff::Verdict, run::RunRequest, verification::Stage,
+};
 use router_engine::{Choice, EngineError};
 use std::{
     sync::{Arc, Mutex, atomic::Ordering},
@@ -64,6 +66,8 @@ async fn a_change_is_planned_checked_reviewed_and_integrated_only_after_approval
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failing_checks_are_repaired_a_bounded_number_of_times_and_then_escalated_once() {
     let world = World::new().await;
+    world.put("value.txt", "good\n");
+    world.commit("works").await;
     // Claims success every time, and is wrong every time.
     let wrong = || {
         scripted(|task, call| {
@@ -94,8 +98,8 @@ async fn failing_checks_are_repaired_a_bounded_number_of_times_and_then_escalate
     );
     assert_eq!(roles(&b), [Role::Debugger]);
     let tests = world.store.tests(run.id).await.unwrap();
-    let (before, after): (Vec<_>, Vec<_>) = tests.iter().partition(|t| t.attempt == 0);
-    assert_eq!((before.len(), after.len()), (1, 4));
+    let count = |stage| tests.iter().filter(|t| t.stage == stage).count();
+    assert_eq!((count(Stage::Baseline), count(Stage::Change)), (1, 4));
     assert!(
         run.workspace.unwrap().worktree.join("value.txt").exists(),
         "the work is preserved"

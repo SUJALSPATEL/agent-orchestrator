@@ -3,7 +3,9 @@
 //! Each phase does its work, stores the results and then changes state in the
 //! same write, so that after a crash the interrupted phase simply runs again.
 
-use crate::engine::{Engine, EngineError, Execution, answer_role, remove_check_worktree, worktree};
+use crate::engine::{
+    Engine, EngineError, Execution, agents_workspace, answer_role, open, remove_check_workspace,
+};
 use crate::step::Prompt;
 use router_agents::Probe;
 use router_core::{
@@ -16,7 +18,7 @@ use router_core::{
 };
 use router_store::{Heartbeat, LEASE_EXPIRY, Lease, StoreError, Ticket};
 use router_workspace::{
-    GitError, Repo,
+    GitError, Repo, Workspace,
     github::{GitHub, NewPullRequest},
     process::End,
     survey::survey,
@@ -97,7 +99,7 @@ impl<'a> Driver<'a> {
         if self.run.state.is_terminal()
             && let Some(info) = &self.run.workspace
         {
-            remove_check_worktree(&self.run.request.repo, &info.worktree).await;
+            remove_check_workspace(info);
         }
         heartbeat.abort();
         self.engine.store.release(&self.lease).await?;
@@ -236,10 +238,10 @@ impl<'a> Driver<'a> {
     }
 
     pub fn assessment(&self) -> router_core::Assessment {
-        self.run
-            .assessment
-            .clone()
-            .unwrap_or_else(|| classify(&self.run.request.text()))
+        self.run.assessment.clone().unwrap_or_else(|| {
+            let request = &self.run.request;
+            classify(&request.text(), request.is_answer_only())
+        })
     }
 
     pub fn base(&self) -> String {
@@ -343,9 +345,12 @@ impl<'a> Driver<'a> {
                 .await?;
             }
         }
-        if let Some(info) = self.run.workspace.clone().filter(|w| !w.worktree.exists()) {
-            repo.add_worktree(&info.worktree, &info.branch, &info.base_commit)
-                .await?;
+        if let Some(info) = self.run.workspace.clone() {
+            // No agent has started yet, so one that is incomplete holds nothing.
+            let tree = agents_workspace(&self.run, &info).await?;
+            if !tree.is_complete() {
+                Box::pin(tree.create(&info.branch, &info.base_commit)).await?;
+            }
         }
 
         if !self.run.request.is_answer_only() {
@@ -382,6 +387,7 @@ impl<'a> Driver<'a> {
             let before = self.stored(Stage::Baseline, &tree).await?;
             facts.checks = Some(before.iter().all(|o| o.passed));
         }
+        facts.read_only = request.is_answer_only();
         let mut found = assess(&request.text(), &facts, request.complexity, request.risk);
         let similar = self.engine.store.similar(found.kind, found.complexity);
         found.estimate = similar.await?;
@@ -449,9 +455,9 @@ impl<'a> Driver<'a> {
     }
 
     async fn implement(&mut self) -> Phase {
-        let tree = worktree(&self.run)?;
+        let tree = open(&self.run).await?;
         let mut prompt = self.brief().implementer();
-        if !tree.dirty_files().await?.is_empty() {
+        if !tree.touched().await?.is_empty() {
             prompt.push_str("\nAn earlier attempt was interrupted. Its unfinished work is in the directory; check it before relying on it.\n");
         }
         let done = self.agent(Role::Implementer, prompt, false).await?;
@@ -460,15 +466,15 @@ impl<'a> Driver<'a> {
 
     async fn repair(&mut self) -> Phase {
         let cause = self.run.repair.clone().unwrap_or(RepairCause::Tests);
-        let tree = worktree(&self.run)?;
+        let tree = open(&self.run).await?;
         let news = if matches!(cause, RepairCause::Human { .. }) {
             Box::pin(self.catch_up(&tree)).await?
         } else {
             None
         };
         tree.snapshot().await?;
-        let files = file_list(&tree, &self.base()).await?;
-        let diff = tree.diff(&self.base()).await?;
+        let files = file_list(tree.files(), &self.base()).await?;
+        let diff = tree.files().diff(&self.base()).await?;
         let report = self.test_report().await?;
         let review = self
             .run
@@ -507,10 +513,10 @@ impl<'a> Driver<'a> {
     }
 
     async fn test(&mut self) -> Phase {
-        let tree = worktree(&self.run)?;
-        // Taken before the checks, so files they generate are not included.
+        let tree = open(&self.run).await?;
         let snapshot = tree.snapshot().await?;
-        if tree.changed_files(&self.base()).await?.is_empty() {
+        let unchanged = tree.files().changed_files(&self.base()).await?.is_empty();
+        if unchanged && snapshot.left_out.is_empty() {
             return Err(Halt::Attention(
                 "the agent finished without changing any files".into(),
             ));
@@ -519,7 +525,7 @@ impl<'a> Driver<'a> {
         self.run.verified = None;
         self.run.verification = None;
         self.run.combined = None;
-        self.run.verified_tree = Some(snapshot.clone());
+        self.run.verified_tree = Some(snapshot.tree.clone());
         self.run.review = self
             .run
             .review
@@ -556,20 +562,19 @@ impl<'a> Driver<'a> {
             .iter()
             .any(|c| c.kind == ConcernKind::ConflictMarkers);
         let nothing_fixed = verification.fixed.is_empty();
+        let same_messages = !verification.remaining_failures.is_empty();
         self.run.verification = Some(verification);
 
         let profile = self.profile()?;
-        // A check that failed before and still fails without saying why may
-        // well be what the task is about.
-        let failed = marked
-            || matches!(status, Status::Failed | Status::Regression)
-            || (status == Status::Inconclusive && broken);
+        let failed = marked || matches!(status, Status::Failed | Status::Regression);
+        let bugfix = self.assessment().kind == TaskKind::Bugfix;
         // One attempt to do better; whether the result is acceptable is then
         // for the reviewer and the person to say.
         let doubtful = status == Status::Compromised
-            || (status == Status::PreExistingFailures
-                && nothing_fixed
-                && self.assessment().kind == TaskKind::Bugfix);
+            || (status == Status::PreExistingFailures && nothing_fixed && bugfix)
+            // A check that failed before and still fails without naming tests
+            // may well be what the task is about.
+            || (status == Status::Inconclusive && broken && (bugfix || !same_messages));
         if failed || (doubtful && self.run.test_repairs == 0) {
             if self.run.test_repairs < profile.max_repairs {
                 self.run.test_repairs += 1;
@@ -607,8 +612,9 @@ impl<'a> Driver<'a> {
     }
 
     async fn review(&mut self) -> Phase {
-        let tree = worktree(&self.run)?;
-        let files = file_list(&tree, &self.base()).await?;
+        let tree = open(&self.run).await?;
+        let tree = tree.files();
+        let files = file_list(tree, &self.base()).await?;
         let diff = tree.diff(&self.base()).await?;
         let report = self.test_report().await?;
         let prompt = Brief {
@@ -713,9 +719,9 @@ impl<'a> Driver<'a> {
 
     async fn integrate(&mut self) -> Phase {
         let outcome = if self.run.as_pull_request {
-            self.open_pull_request().await
+            Box::pin(self.open_pull_request()).await
         } else {
-            self.try_integrate().await
+            Box::pin(self.try_integrate()).await
         };
         match outcome {
             Ok(None) if self.run.pull_request.is_some() => {
@@ -750,8 +756,10 @@ impl<'a> Driver<'a> {
             return Err(GitError::Refused("the run started from a detached HEAD".into()).into());
         };
         let title = self.run.request.title();
-        let commit = worktree(&self.run)?.commit_tree(&tree, &title).await?;
         let repo = Repo::at(&self.run.request.repo);
+        let commit = repo
+            .commit_on_branch(&info.branch, &info.base_commit, &tree, &title)
+            .await?;
         let (remote, base) = repo.upstream(target).await?;
         repo.publish(&remote, &commit, &info.branch).await?;
         let redactor = self.engine.store.redactor();
@@ -783,14 +791,16 @@ impl<'a> Driver<'a> {
             return Err(Halt::Attention("there is nothing to integrate".into()));
         };
         let title = self.run.request.title();
-        let source = worktree(&self.run)?.commit_tree(&tree, &title).await?;
+        let repo = Repo::at(&self.run.request.repo);
+        let source = repo
+            .commit_on_branch(&info.branch, &info.base_commit, &tree, &title)
+            .await?;
         let Some(target) = &info.target_branch else {
             return refuse(format!(
                 "the run started from a detached HEAD; merge the branch '{}' yourself",
                 info.branch
             ));
         };
-        let repo = Repo::at(&self.run.request.repo);
         repo.ready_for(target, &source).await?;
         let head = repo.head().await?;
         if repo.contains(&head, &source).await? {
@@ -820,7 +830,7 @@ impl<'a> Driver<'a> {
             repo.fast_forward(target, &head, &commit).await?;
             return Ok(Some(commit));
         }
-        let conflicts = repo.conflicts(&head, &source).await?;
+        let (_, conflicts) = repo.merge(&head, &source).await?;
         if !conflicts.is_empty() {
             return refuse(format!(
                 "'{target}' has newer commits that conflict in {}; request changes to have an agent resolve this",
@@ -858,47 +868,41 @@ impl<'a> Driver<'a> {
     /// Brings newer commits of the target branch into the worktree, so that
     /// requested changes are made to the code they will be merged into.
     /// Returns what the agent has to know about it.
-    async fn catch_up(&mut self, tree: &Repo) -> Phase<Option<String>> {
+    async fn catch_up(&mut self, tree: &Workspace) -> Phase<Option<String>> {
         let Some(info) = self.run.workspace.clone() else {
             return Ok(None);
         };
         let Some(target) = &info.target_branch else {
             return Ok(None);
         };
-        let incoming = match tree.merging().await? {
-            // Interrupted right after the merge.
-            Some(commit) if commit != info.base_commit => commit,
-            Some(_) => return Ok(None),
-            None => {
-                let repo = Repo::at(&self.run.request.repo);
-                let Some(head) = repo.branch_head(target).await? else {
-                    return Ok(None);
-                };
-                if tree.contains("HEAD", &head).await?
-                    || !tree.contains(&head, &info.base_commit).await?
-                {
-                    return Ok(None);
-                }
-                let snapshot = tree.snapshot().await?;
-                tree.commit_tree(&snapshot, &self.run.request.title())
-                    .await?;
-                tree.merge_into_worktree(&head).await?;
-                head
-            }
+        let repo = Repo::at(&self.run.request.repo);
+        let Some(head) = repo.branch_head(target).await? else {
+            return Ok(None);
         };
+        if repo.contains(&info.base_commit, &head).await?
+            || !repo.contains(&head, &info.base_commit).await?
+        {
+            return Ok(None);
+        }
+        let own = tree.snapshot().await?.tree;
+        let title = self.run.request.title();
+        let own = repo.commit(&own, &[&info.base_commit], &title).await?;
+        let (merged, conflicts) = repo.merge(&head, &own).await?;
+        // The files first: merging twice does no harm, but files without the
+        // newer commits would look as if those had been undone.
+        tree.replace(&merged).await?;
+        tree.reset_metadata(&info.branch, &head).await?;
         if let Some(workspace) = &mut self.run.workspace {
-            workspace.base_commit = incoming.clone();
+            workspace.base_commit = head;
         }
         self.run.combined = None;
         self.run.error = None;
         self.save().await?;
-        tree.snapshot().await?;
-        let marked = tree.conflict_markers(&incoming, "").await?;
         let mut message = format!("Newer commits of '{target}' were merged into the directory.");
-        if !marked.is_empty() {
+        if !conflicts.is_empty() {
             message.push_str(&format!(
                 " Resolve the conflict markers in: {}.",
-                marked.join(", ")
+                conflicts.join(", ")
             ));
         }
         self.event(EventKind::Note {
@@ -920,7 +924,6 @@ async fn file_list(tree: &Repo, base: &str) -> Phase<Vec<String>> {
         .collect())
 }
 
-/// First line of the task, short enough for a commit subject.
 /// For whoever reviews the pull request. Contains what this program knows and
 /// nothing that an agent wrote.
 fn pull_request_body(run: &RunRecord) -> String {

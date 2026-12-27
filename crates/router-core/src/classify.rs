@@ -18,6 +18,8 @@ pub struct Facts {
     pub recent_commits: u32,
     /// Whether there are checks, and whether they passed before the change.
     pub checks: Option<bool>,
+    /// The run cannot change anything, whatever the task says.
+    pub read_only: bool,
 }
 
 const KINDS: &[(TaskKind, &[&str])] = &[
@@ -149,13 +151,16 @@ fn hits<'a>(text: &str, phrases: &[&'a str]) -> Vec<&'a str> {
         .collect()
 }
 
-pub fn classify(task: &str) -> Assessment {
+/// Assesses the wording. `read_only` is what the run may do: a task that sounds
+/// like a question can still lead to changes.
+pub fn classify(task: &str, read_only: bool) -> Assessment {
     let text = task.to_lowercase();
     let mut reasons = Vec::new();
 
     // The earliest keyword wins: "Fix the docs build" is a fix, not a docs task.
     let kind = KINDS
         .iter()
+        .filter(|(kind, _)| read_only || !matches!(kind, TaskKind::Question | TaskKind::Review))
         .flat_map(|(kind, phrases)| {
             hits(&text, phrases)
                 .into_iter()
@@ -174,7 +179,6 @@ pub fn classify(task: &str) -> Assessment {
         });
 
     let (high, medium) = (hits(&text, HIGH_RISK), hits(&text, MEDIUM_RISK));
-    let read_only = matches!(kind, TaskKind::Question | TaskKind::Review);
     let risk = if read_only {
         reasons.push("risk low: read-only task".into());
         Level::Low
@@ -278,8 +282,8 @@ pub fn assess(
     complexity: Option<Level>,
     risk: Option<Level>,
 ) -> Assessment {
-    let mut a = classify(task);
-    let read_only = matches!(a.kind, TaskKind::Question | TaskKind::Review);
+    let read_only = facts.read_only;
+    let mut a = classify(task, read_only);
     let up = |level: Level| match level {
         Level::Low => Level::Medium,
         _ => Level::High,
@@ -403,7 +407,7 @@ mod tests {
             ),
         ];
         for (task, kind, complexity, risk) in cases {
-            let got = classify(task);
+            let got = classify(task, kind == TaskKind::Review);
             assert_eq!(
                 (got.kind, got.complexity, got.risk),
                 (kind, complexity, risk),
@@ -416,17 +420,32 @@ mod tests {
     #[test]
     fn sensitive_changes_are_high_risk_but_lookalike_words_are_not() {
         assert_eq!(
-            classify("Add password reset to authentication").risk,
+            classify("Add password reset to authentication", false).risk,
             Level::High
         );
-        assert_eq!(classify("Show who authored each post").risk, Level::Low);
+        assert_eq!(
+            classify("Show who authored each post", false).risk,
+            Level::Low
+        );
+        for polite in [
+            "What we need: rotate the password hashing",
+            "Why not review the payment code and fix it?",
+        ] {
+            let got = classify(polite, false);
+            assert_eq!(got.risk, Level::High, "{got:?}");
+            assert!(got.kind != TaskKind::Question && got.kind != TaskKind::Review);
+        }
+        assert_eq!(classify("What does auth do?", true).risk, Level::Low);
     }
 
     #[test]
     fn length_does_not_matter_but_the_repository_does() {
         let task = "Fix the rounding in the cart";
         let long = format!("{task}. {}", "This is how it shows. ".repeat(80));
-        assert_eq!(classify(task).complexity, classify(&long).complexity);
+        assert_eq!(
+            classify(task, false).complexity,
+            classify(&long, false).complexity
+        );
 
         let one = Facts {
             files: 50,
@@ -437,7 +456,7 @@ mod tests {
         };
         let a = assess(task, &one, None, None);
         assert_eq!((a.complexity, a.risk), (Level::Low, Level::Low), "{a:?}");
-        assert!(a.confidence > classify(task).confidence);
+        assert!(a.confidence > classify(task, false).confidence);
 
         let sensitive = Facts {
             named: vec!["src/auth/session.ts".into()],

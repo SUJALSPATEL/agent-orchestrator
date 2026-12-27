@@ -20,6 +20,8 @@ use tokio_util::sync::CancellationToken;
 /// How much of each output stream is kept by default. The end matters most:
 /// that is where failures are reported.
 const KEEP: usize = 512 * 1024;
+/// How long processes may outlive the one that started them.
+const LEFT_OVER: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
 pub enum ProcessError {
@@ -113,7 +115,16 @@ impl ProcessSpec {
         let mut end = End::Exited;
         let supervise = async {
             tokio::select! {
-                status = child.wait() => return status,
+                // The program itself. What it leaves running, such as a build
+                // server, would otherwise make it seem to take forever.
+                status = child.inner_mut().wait() => {
+                    if let Ok(done) = tokio::time::timeout(LEFT_OVER, child.wait()).await {
+                        return done;
+                    }
+                    child.start_kill()?;
+                    let _ = tokio::time::timeout(LEFT_OVER, child.wait()).await;
+                    return status;
+                }
                 () = tokio::time::sleep(timeout) => end = End::TimedOut,
                 () = cancel.cancelled() => end = End::Cancelled,
             }

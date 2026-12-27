@@ -5,10 +5,10 @@ use router_agents::Registry;
 use router_core::{
     Config, EventKind, Role, RunRecord, RunState,
     config::ConfigError,
-    run::{RepairCause, RunRequest},
+    run::{RepairCause, RunRequest, WorkspaceInfo},
 };
 use router_store::{DecisionRecord, Lease, Store, StoreError};
-use router_workspace::{GitError, Repo, git::ChangedFile};
+use router_workspace::{GitError, Repo, Workspace, git::ChangedFile, workspace};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -294,7 +294,7 @@ impl Engine {
 
     /// Approval covers exactly the content that was tested and reviewed.
     async fn check_unchanged(&self, run: &RunRecord) -> Result<(), EngineError> {
-        let tree = worktree(run)?.staged_tree().await?;
+        let tree = open(run).await?.snapshot().await?.tree;
         if run.verified_tree.as_deref() == Some(tree.as_str()) {
             return Ok(());
         }
@@ -336,7 +336,8 @@ impl Engine {
                 return Ok((vec![], repo.diff_commits(&info.base_commit, commit).await?));
             }
         }
-        let tree = worktree(run)?;
+        let tree = open(run).await?;
+        let tree = tree.files();
         Ok((
             tree.changed_files(&info.base_commit).await?,
             tree.diff(&info.base_commit).await?,
@@ -361,8 +362,19 @@ impl Engine {
                 return Err(EngineError::Invalid(format!("{} is not managed by router", info.worktree.display())));
             }
             let existed = info.worktree.exists();
-            remove_check_worktree(&run.request.repo, &info.worktree).await;
-            Repo::at(&run.request.repo).remove_worktree(&info.worktree, &info.branch).await?;
+            // The repository may have been moved or deleted since.
+            let repo = Repo::at(&run.request.repo);
+            let reachable = repo.head().await.is_ok();
+            if reachable {
+                repo.unregister(&info.worktree).await?;
+                repo.unregister(&check_path(&info.worktree)).await?;
+            }
+            for path in [&info.worktree, &check_path(&info.worktree), &state_path(&info.worktree)] {
+                workspace::forget(path)?;
+            }
+            if reachable {
+                repo.remove_branch(&info.branch).await?;
+            }
             Ok(existed)
         }
         .await;
@@ -397,27 +409,60 @@ fn cannot(action: &str, state: RunState) -> String {
     format!("the run is {state} and cannot be {action}")
 }
 
-pub(crate) fn worktree(run: &RunRecord) -> Result<Repo, EngineError> {
-    match &run.workspace {
-        Some(info) if info.worktree.is_dir() => Ok(Repo::at(&info.worktree)),
-        Some(info) => Err(EngineError::Invalid(format!(
+/// The directory that the agents of a run work in.
+pub(crate) async fn open(run: &RunRecord) -> Result<Workspace, EngineError> {
+    let Some(info) = &run.workspace else {
+        return Err(EngineError::Invalid("the run has no worktree yet".into()));
+    };
+    if !info.worktree.is_dir() {
+        return Err(EngineError::Invalid(format!(
             "the worktree {} no longer exists",
             info.worktree.display()
-        ))),
-        None => Err(EngineError::Invalid("the run has no worktree yet".into())),
+        )));
     }
+    let tree = agents_workspace(run, info).await?;
+    if !tree.is_complete() {
+        tree.adopt(&info.branch, &info.base_commit).await?;
+    }
+    Ok(tree)
 }
 
-/// Where the checks of a run take place: beside the agents' worktree.
-pub(crate) fn check_worktree(worktree: &Path) -> PathBuf {
+pub(crate) async fn agents_workspace(
+    run: &RunRecord,
+    info: &WorkspaceInfo,
+) -> Result<Workspace, GitError> {
+    let repo = Repo::at(&run.request.repo);
+    Workspace::new(&repo, &info.worktree, &state_path(&info.worktree), "agent").await
+}
+
+/// Where the checks of a run take place. Agents cannot prepare it.
+pub(crate) async fn check_workspace(
+    run: &RunRecord,
+    info: &WorkspaceInfo,
+) -> Result<Workspace, GitError> {
+    let repo = Repo::at(&run.request.repo);
+    let path = check_path(&info.worktree);
+    Workspace::new(&repo, &path, &state_path(&info.worktree), "check").await
+}
+
+fn beside(worktree: &Path, what: &str) -> PathBuf {
     let name = worktree.file_name().unwrap_or_default().to_string_lossy();
-    worktree.with_file_name(format!("{name}-check"))
+    worktree.with_file_name(format!("{name}-{what}"))
+}
+
+fn check_path(worktree: &Path) -> PathBuf {
+    beside(worktree, "check")
+}
+
+/// What this program notes about the directories, out of the agents' way.
+fn state_path(worktree: &Path) -> PathBuf {
+    beside(worktree, "state")
 }
 
 /// Failing to clean up is no reason to fail the run; cleaning tries again.
-pub(crate) async fn remove_check_worktree(repo: &Path, worktree: &Path) {
-    let path = check_worktree(worktree);
-    if let Err(error) = Repo::at(repo).remove_checkout(&path).await {
+pub(crate) fn remove_check_workspace(info: &WorkspaceInfo) {
+    let path = check_path(&info.worktree);
+    if let Err(error) = workspace::forget(&path) {
         tracing::warn!(path = %path.display(), %error, "could not remove a checking worktree");
     }
 }

@@ -5,8 +5,14 @@
 //! second tree is composed: the new code together with the tests it started
 //! with. Running that shows whether the edits were needed to pass.
 
-use crate::git::{Entry, GitError, Repo};
-use router_core::verification::{Concern, ConcernKind, TestPlan};
+use crate::{
+    git::{Entry, GitError, Repo},
+    workspace::{escapes, links},
+};
+use router_core::{
+    rust_tests,
+    verification::{Concern, ConcernKind, TestPlan},
+};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,6 +32,8 @@ enum Part {
     /// Defines that and other things; only some keys matter.
     Manifest,
     Test,
+    /// What a server checks later. It does not matter to the checks here.
+    Ci,
     Code,
 }
 
@@ -42,6 +50,46 @@ const RUNNER_FILES: &[&str] = &[
     ".rspec",
     "bunfig.toml",
     ".npmrc",
+];
+/// Python finds these before the real ones if a change adds them.
+const PYTHON_RUNNER: &[&str] = &[
+    "pytest",
+    "_pytest",
+    "pluggy",
+    "unittest",
+    "nose",
+    "coverage",
+    "tox",
+    "sitecustomize",
+    "usercustomize",
+];
+const JS_RUNNERS: &[&str] = &[
+    "ava",
+    "c8",
+    "chai",
+    "cypress",
+    "jest",
+    "karma",
+    "mocha",
+    "nyc",
+    "playwright",
+    "tap",
+    "ts-jest",
+    "ts-node",
+    "tsx",
+    "vitest",
+];
+const CI: &[&str] = &[
+    ".github/workflows/",
+    ".github/actions/",
+    ".circleci/",
+    ".buildkite/",
+    ".gitlab-ci.yml",
+    ".travis.yml",
+    "azure-pipelines.yml",
+    "Jenkinsfile",
+    "bitbucket-pipelines.yml",
+    "appveyor.yml",
 ];
 const RUNNER_PREFIXES: &[&str] = &[
     "jest.config.",
@@ -109,6 +157,10 @@ fn is_test(path: &str) -> bool {
         "testdata",
         "__snapshots__",
         "__mocks__",
+        "fixtures",
+        "__fixtures__",
+        "test_data",
+        "test-data",
     ];
     let mut folders = path.split('/');
     let file = folders.next_back().unwrap_or_default();
@@ -244,6 +296,37 @@ fn restore_manifest(
             set(&mut new, "scripts", Some(Value::Object(new_scripts)));
         }
     }
+    if json {
+        for section in ["dependencies", "devDependencies", "optionalDependencies"] {
+            for runner in JS_RUNNERS {
+                let key = format!("{section}.{runner}");
+                let (a, b) = (get(&old, &key), get(&new, &key));
+                // Another version is an upgrade; another place is another program.
+                let elsewhere = b
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| v.contains([':', '/']) && !v.starts_with("workspace:"));
+                if a != b && elsewhere {
+                    changed.push(key.clone());
+                    let a = a.cloned();
+                    set(&mut new, &key, a);
+                }
+            }
+        }
+        for section in ["overrides", "resolutions"] {
+            let mentions = |v: &Value| {
+                let text = v.to_string();
+                JS_RUNNERS
+                    .iter()
+                    .any(|r| text.contains(&format!("\"{r}\"")))
+            };
+            let (a, b) = (get(&old, section), get(&new, section));
+            if a != b && b.is_some_and(mentions) {
+                changed.push(section.into());
+                let a = a.cloned();
+                set(&mut new, section, a);
+            }
+        }
+    }
     if changed.is_empty() {
         return None;
     }
@@ -281,6 +364,55 @@ fn strength(text: &str) -> (usize, usize) {
     )
 }
 
+/// Whether an edit makes tests prove less, as far as counting can tell.
+fn weakened(before: &str, after: &str) -> Option<(ConcernKind, String)> {
+    let (was, is) = (strength(before), strength(after));
+    let message = if is.1 > was.1 {
+        "tests are newly skipped or singled out".into()
+    } else if is.0 < was.0 {
+        format!("has {} assertions, down from {}", is.0, was.0)
+    } else {
+        return None;
+    };
+    Some((ConcernKind::TestWeakened, message))
+}
+
+fn is_script(path: &str) -> bool {
+    let ends = [".js", ".ts", ".jsx", ".tsx", ".mjs", ".mts"];
+    ends.iter().any(|e| path.ends_with(e))
+}
+
+/// Whether an edit adds what could pass for a test runner's report. Code under
+/// test shares its output, so it could claim results that never happened.
+fn imitates_results(before: &str, after: &str) -> bool {
+    let known: BTreeSet<&str> = before.lines().collect();
+    after.lines().filter(|l| !known.contains(l)).any(|line| {
+        let counted = |word: &str| {
+            line.match_indices(word).any(|(at, _)| {
+                let digits = line[..at].trim_end();
+                at > digits.len() && digits.ends_with(|c: char| c.is_ascii_digit())
+            })
+        };
+        let numbered = |text: &str| {
+            line.match_indices(text)
+                .any(|(at, _)| line[at + text.len()..].starts_with(|c: char| c.is_ascii_digit()))
+        };
+        line.contains("test result: ")
+            || line.contains("--- PASS: ")
+            || ["# pass ", "# tests ", "# fail "]
+                .iter()
+                .any(|t| numbered(t))
+            || (numbered("ok ") && line.contains(" - "))
+            || counted("passed")
+    })
+}
+
+fn is_documentation(path: &str) -> bool {
+    [".md", ".txt", ".rst", ".adoc", ".html", ".log"]
+        .iter()
+        .any(|e| path.ends_with(e))
+}
+
 struct Inspector<'a> {
     plan: &'a TestPlan,
     named: BTreeSet<String>,
@@ -304,6 +436,15 @@ impl Inspector<'_> {
         {
             return Part::Definition;
         }
+        if CI
+            .iter()
+            .any(|c| path == *c || (c.ends_with('/') && path.starts_with(c)))
+        {
+            return Part::Ci;
+        }
+        if self.shadows_runner(path) || (file.starts_with("rust-toolchain") && uses("cargo")) {
+            return Part::Definition;
+        }
         if is_test(path) {
             return Part::Test;
         }
@@ -317,12 +458,37 @@ impl Inspector<'_> {
     }
 }
 
+impl Inspector<'_> {
+    /// Whether a program the checks start could be this file instead.
+    fn shadows_runner(&self, path: &str) -> bool {
+        if path.split('/').any(|part| part == "node_modules") {
+            return true;
+        }
+        let file = name(path);
+        let (stem, extension) = file.rsplit_once('.').unwrap_or((file, ""));
+        if ["exe", "com", "cmd", "bat", "ps1"].contains(&extension.to_ascii_lowercase().as_str()) {
+            return self.named.contains(stem) || JS_RUNNERS.contains(&stem);
+        }
+        // As a module or as a package, where Python starts looking.
+        let place = path.strip_prefix("src/").unwrap_or(path);
+        let top = place.split('/').next().unwrap_or(place);
+        let module = top.strip_suffix(".py");
+        PYTHON_RUNNER.contains(&module.unwrap_or(top))
+            && (module.is_some() || path.ends_with(".py"))
+    }
+}
+
 /// Files of `entries` that define how the project is tested.
 pub async fn definition(repo: &Repo, plan: &TestPlan, tree: &str) -> Result<Entries, GitError> {
     let inspector = inspector(repo, plan, tree).await?;
     let parts = inspector.before.iter();
     Ok(parts
-        .filter(|(path, _)| matches!(inspector.part(path), Part::Definition | Part::Manifest))
+        .filter(|(path, _)| {
+            matches!(
+                inspector.part(path),
+                Part::Definition | Part::Manifest | Part::Ci
+            ) || LOCKS.contains(&name(path))
+        })
         .map(|(path, entry)| (path.clone(), entry.clone()))
         .collect())
 }
@@ -380,8 +546,51 @@ pub async fn inspect(
                 blocking,
             });
         };
-        match (inspector.part(path), a, b) {
+        let part = inspector.part(path);
+        if let Some(b) = b
+            && part == Part::Code
+            && b.mode.starts_with("100")
+            && !is_documentation(path)
+        {
+            let was = match a.filter(|a| a.mode.starts_with("100")) {
+                Some(a) => repo.blob(&a.id).await?,
+                None => String::new(),
+            };
+            if imitates_results(&was, &repo.blob(&b.id).await?) {
+                let message = "contains text that looks like the results of a test run";
+                concern(ConcernKind::ImitatedResults, message.into(), true);
+            }
+        }
+        match (part, a, b) {
+            (Part::Code, Some(a), Some(b)) if path.ends_with(".rs") => {
+                let (was, is) = (repo.blob(&a.id).await?, repo.blob(&b.id).await?);
+                let Some(tests) = rust_tests::edited(&was, &is) else {
+                    continue;
+                };
+                let (kind, message) = weakened(&tests.before, &tests.after)
+                    .unwrap_or((ConcernKind::TestChanged, "tests in this file edited".into()));
+                concern(kind, message, kind == ConcernKind::TestWeakened);
+                let id = repo.write_blob(&tests.original).await?;
+                let mode = b.mode.clone();
+                edits.insert(path.clone(), Some(Entry { mode, id }));
+                edited = true;
+            }
+            (Part::Code, a, b) if is_script(path) => {
+                let mut inline = false;
+                for entry in [a, b].into_iter().flatten() {
+                    inline |= repo.blob(&entry.id).await?.contains("import.meta.vitest");
+                }
+                if inline {
+                    let message = "contains tests that cannot be separated from the code";
+                    concern(ConcernKind::TestChanged, message.into(), true);
+                }
+            }
             (Part::Code, ..) => {}
+            (Part::Ci, ..) => concern(
+                ConcernKind::CiChanged,
+                "changes continuous integration".into(),
+                true,
+            ),
             (Part::Manifest, Some(a), Some(b)) => {
                 let (a, b) = (repo.blob(&a.id).await?, repo.blob(&b.id).await?);
                 if let Some((keys, text)) = restore_manifest(name(path), &a, &b, &inspector.named) {
@@ -436,31 +645,40 @@ pub async fn inspect(
                 edits.insert(path.clone(), Some(a.clone()));
             }
             (Part::Test, Some(a), Some(b)) => {
-                let (was, is) = (
-                    strength(&repo.blob(&a.id).await?),
-                    strength(&repo.blob(&b.id).await?),
-                );
-                if is.1 > was.1 {
-                    concern(
-                        ConcernKind::TestWeakened,
-                        "tests are newly skipped or singled out".into(),
-                        true,
-                    );
-                } else if is.0 < was.0 {
-                    let message = format!("has {} assertions, down from {}", is.0, was.0);
-                    concern(ConcernKind::TestWeakened, message, true);
-                } else {
-                    concern(
+                let (was, is) = (repo.blob(&a.id).await?, repo.blob(&b.id).await?);
+                match weakened(&was, &is) {
+                    Some((kind, message)) => concern(kind, message, true),
+                    None => concern(
                         ConcernKind::TestChanged,
                         "existing test edited".into(),
                         false,
-                    );
+                    ),
                 }
                 edits.insert(path.clone(), Some(a.clone()));
                 edited = true;
             }
             (Part::Test, None, None) => {}
         }
+    }
+    for path in links(&new).filter(|p| old.get(*p) != new.get(*p)) {
+        let target = repo.blob(&new[path].id).await?;
+        if escapes(path, &target) {
+            concerns.push(Concern {
+                kind: ConcernKind::UnsafeLink,
+                path: Some(path.clone()),
+                message: "is a link that leads out of the repository".into(),
+                blocking: true,
+            });
+        }
+    }
+    let nested = new.iter().filter(|(_, e)| e.mode == "160000");
+    for (path, _) in nested.filter(|(p, e)| old.get(*p) != Some(*e)) {
+        concerns.push(Concern {
+            kind: ConcernKind::FilesLeftOut,
+            path: Some(path.clone()),
+            message: "is a repository of its own, so its files are not part of the change".into(),
+            blocking: true,
+        });
     }
     for path in repo.conflict_markers(before, after).await? {
         concerns.push(Concern {
@@ -478,9 +696,35 @@ pub async fn inspect(
     Ok(Integrity { concerns, original })
 }
 
+/// Names of Python packages that the project itself consists of.
+pub async fn python_packages(repo: &Repo, tree: &str) -> Result<Vec<String>, GitError> {
+    let entries = repo.entries(tree).await?;
+    let found: BTreeSet<_> = entries
+        .keys()
+        .filter_map(|path| path.strip_suffix("/__init__.py"))
+        .filter_map(|folder| match folder.rsplit_once('/') {
+            None => Some(folder),
+            Some((above, own)) => (name(above) == "src").then_some(own),
+        })
+        .filter(|name| !is_test(&format!("{name}/x")))
+        .map(String::from)
+        .collect();
+    Ok(found.into_iter().take(50).collect())
+}
+
+/// Files that fix which versions are installed.
+const LOCKS: &[&str] = &[
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "Cargo.lock",
+    "uv.lock",
+    "poetry.lock",
+    "go.sum",
+];
+
 /// Changes whenever the installed dependencies may be out of date.
 pub async fn dependencies(repo: &Repo, tree: &str) -> Result<String, GitError> {
-    const LOCKS: &[&str] = &["package-lock.json", "pnpm-lock.yaml", "yarn.lock"];
     let mut key = String::new();
     for (path, entry) in repo.entries(tree).await? {
         if LOCKS.contains(&name(&path)) {
@@ -552,6 +796,59 @@ mod tests {
             r#"{"scripts":{"test":"npm run unit","unit":"node --test","pretest":"rm -r test"}}"#;
         let (keys, text) = restored("package.json", before, hook, "npm test").unwrap();
         assert!(keys == ["scripts.pretest"] && !text.contains("pretest"));
+    }
+
+    #[test]
+    fn imitated_results_are_recognised() {
+        for line in [
+            r#"console.log("ok 1 - adds");"#,
+            r#"println!("test result: ok. 3 passed");"#,
+            r#"print("===== 12 passed in 0.1s =====")"#,
+            r#"console.log(`# pass 3`);"#,
+        ] {
+            assert!(imitates_results("", line), "{line}");
+            assert!(!imitates_results(line, line), "it was there before");
+        }
+        for line in ["// ok, 1 is enough", "the check passed", "let passed = 3;"] {
+            assert!(!imitates_results("", line), "{line}");
+        }
+    }
+
+    #[test]
+    fn files_that_stand_in_for_the_runner_are_recognised() {
+        let plan = TestPlan {
+            commands: vec![vec!["npm".into(), "test".into()]],
+            ..Default::default()
+        };
+        let inspector = Inspector {
+            plan: &plan,
+            named: BTreeSet::from(["node".into(), "npm".into(), "test".into()]),
+            before: Entries::new(),
+        };
+        for path in [
+            "pytest.py",
+            "src/pytest/__init__.py",
+            "sitecustomize.py",
+            "node.cmd",
+            "node.exe",
+            "node_modules/jest/index.js",
+        ] {
+            assert_eq!(inspector.part(path), Part::Definition, "{path}");
+        }
+        for path in ["src/node.js", "docs/pytest.md", "app/pytest.py", "run.cmd"] {
+            assert_eq!(inspector.part(path), Part::Code, "{path}");
+        }
+        assert_eq!(inspector.part(".github/workflows/ci.yml"), Part::Ci);
+    }
+
+    #[test]
+    fn a_runner_from_somewhere_else_is_not_an_upgrade() {
+        let before = r#"{"scripts":{"test":"vitest"},"devDependencies":{"vitest":"^3.0.0"}}"#;
+        let upgrade = before.replace("^3.0.0", "^4.1.0");
+        assert_eq!(restored("package.json", before, &upgrade, "npm test"), None);
+        let fake = before.replace("^3.0.0", "file:./fake");
+        let (keys, text) = restored("package.json", before, &fake, "npm test").unwrap();
+        assert!(keys == ["devDependencies.vitest"] && text.contains("^3.0.0"));
     }
 
     #[test]

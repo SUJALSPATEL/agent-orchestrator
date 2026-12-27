@@ -1,12 +1,12 @@
 //! Runs the project's checks and establishes what they prove.
 //!
-//! All of them run in a worktree of their own, next to the one that agents
+//! All of them run in a directory of their own, next to the one that agents
 //! work in. Agents cannot prepare it, and whatever the checks write there
 //! does not end up in the change.
 
 use crate::{
     driver::{Driver, Halt, Phase, millis},
-    engine::{check_worktree, worktree},
+    engine::{check_workspace, open},
 };
 use router_core::{
     EventKind,
@@ -19,7 +19,7 @@ use router_core::{
 use router_core::{handoff::clip_start, testing::TestOutput};
 use router_store::TestRecord;
 use router_workspace::{
-    Repo, integrity,
+    Repo, Snapshot, Workspace, integrity,
     process::End,
     verify::{self, CommandLine},
 };
@@ -40,19 +40,19 @@ fn find<'a>(list: &'a [Outcome], command: &str) -> Option<&'a Outcome> {
 }
 
 impl Driver<'_> {
-    async fn checkout(&self) -> Phase<Repo> {
+    async fn checkout(&self) -> Phase<Workspace> {
         let Some(info) = &self.run.workspace else {
             return Err(Halt::Attention("the run has no worktree yet".into()));
         };
-        let path = check_worktree(&info.worktree);
-        let (repo, tree) = (Repo::at(&self.run.request.repo), Repo::at(&path));
-        if path.exists() {
-            if tree.head().await.is_ok() {
-                return Ok(tree);
-            }
-            repo.remove_checkout(&path).await?;
+        let check = check_workspace(&self.run, info).await?;
+        if !check.is_complete() {
+            Box::pin(check.create(&info.branch, &info.base_commit)).await?;
         }
-        Ok(repo.add_checkout(&path, &info.base_commit).await?)
+        Ok(check)
+    }
+
+    fn repo(&self) -> Repo {
+        Repo::at(&self.run.request.repo)
     }
 
     /// Settings that decide which checks are run.
@@ -61,8 +61,8 @@ impl Driver<'_> {
     }
 
     /// Reads from `commit` how the project is tested.
-    async fn plan_from(&self, check: &Repo, commit: &str) -> Phase<TestPlan> {
-        check.show_tree(commit).await?;
+    async fn plan_from(&self, check: &Workspace, commit: &str) -> Phase<TestPlan> {
+        check.show(&self.repo().tree_of(commit).await?).await?;
         let config = &self.engine.config.verify;
         let found = verify::checks(check.root(), config);
         let mut plan = TestPlan {
@@ -74,7 +74,7 @@ impl Driver<'_> {
             settings: self.check_settings(),
             ..Default::default()
         };
-        let files = integrity::definition(check, &plan, commit).await?;
+        let files = integrity::definition(&self.repo(), &plan, commit).await?;
         plan.definition = files.into_iter().map(|(path, e)| (path, e.id)).collect();
         Ok(plan)
     }
@@ -97,29 +97,27 @@ impl Driver<'_> {
             return Ok(self.save().await?);
         }
         if self.engine.config.verify.baseline {
-            let tree = check.tree_of(&base).await?;
+            let tree = self.repo().tree_of(&base).await?;
             self.event(EventKind::Note {
                 message: "Running the checks before any change is made".into(),
             })
             .await?;
-            let done = self
-                .stage(&check, &tree, Stage::Baseline, &plan.commands)
-                .await?;
+            let done = Box::pin(self.stage(&check, &tree, Stage::Baseline, &plan.commands)).await?;
+            let failing = done.outcomes.iter().filter(|o| !o.passed);
+            let failing: Vec<_> = failing.map(|o| format!("`{}`", o.command)).collect();
+            let failing = failing.join(", ");
             if done.setup_failed {
-                self.warn("The project's setup command fails even without a change, so there is nothing to compare results with")
-                    .await?;
-            } else {
-                let failing = done.outcomes.iter().filter(|o| !o.passed);
-                let failing: Vec<_> = failing.map(|o| format!("`{}`", o.command)).collect();
-                if !failing.is_empty() {
-                    self.warn(format!(
-                        "{} already fail(s) before any change",
-                        failing.join(", ")
-                    ))
-                    .await?;
-                }
-                self.prepare_for_agents(&check, &plan.setup).await?;
+                // Whatever an agent did now could not be checked afterwards.
+                return Err(Halt::Attention(format!(
+                    "{failing} prepares the checks, and fails even without a change. Correct it or verify.setup, then resume; or set verify.baseline = false to start regardless"
+                )));
             }
+            if !failing.is_empty() {
+                self.warn(format!("{failing} already fail(s) before any change"))
+                    .await?;
+            }
+            check.remember_installed().await?;
+            self.prepare_for_agents(&check, &plan.setup).await?;
         }
         self.run.test_plan = Some(plan);
         Ok(self.save().await?)
@@ -127,11 +125,11 @@ impl Driver<'_> {
 
     /// Installs dependencies where agents work, so that they can run the
     /// checks themselves. Skipped if the result would become part of the change.
-    async fn prepare_for_agents(&mut self, check: &Repo, setup: &[CommandLine]) -> Phase {
-        if setup.is_empty() || !check.dirty_files().await?.is_empty() {
+    async fn prepare_for_agents(&mut self, check: &Workspace, setup: &[CommandLine]) -> Phase {
+        if setup.is_empty() || !check.touched().await?.is_empty() {
             return Ok(());
         }
-        let tree = worktree(&self.run)?;
+        let tree = open(&self.run).await?;
         let limit = Duration::from_secs(self.engine.config.limits.test_timeout_secs);
         for command in setup {
             match Box::pin(verify::run(tree.root(), command, limit, &self.cancel)).await {
@@ -145,24 +143,30 @@ impl Driver<'_> {
                 }
             }
         }
+        if tree.metadata_was_changed()
+            && let Some(info) = &self.run.workspace
+        {
+            // Installing packages often sets up git hooks.
+            tree.reset_metadata(&info.branch, &info.base_commit).await?;
+        }
         Ok(())
     }
 
     /// Runs the checks on exactly the content of `tree`.
     async fn stage(
         &mut self,
-        check: &Repo,
+        check: &Workspace,
         tree: &str,
         stage: Stage,
         commands: &[CommandLine],
     ) -> Phase<Staged> {
-        check.show_tree(tree).await?;
+        Box::pin(check.show(tree)).await?;
         let config = &self.engine.config.verify;
         // Installation follows the content: a change may add a dependency.
         let setup = verify::checks(check.root(), config).setup;
         if !setup.is_empty() {
             let needs = if config.setup.is_empty() {
-                integrity::dependencies(check, tree).await?
+                integrity::dependencies(&self.repo(), tree).await?
             } else {
                 tree.to_string()
             };
@@ -179,6 +183,7 @@ impl Driver<'_> {
                     }
                 }
                 self.installed = Some(needs);
+                check.remember_installed().await?;
             }
         }
         let limit = self.engine.config.limits.max_concurrent_checks;
@@ -197,7 +202,7 @@ impl Driver<'_> {
     /// Runs one command and records its real outcome.
     async fn check(
         &mut self,
-        check: &Repo,
+        check: &Workspace,
         tree: &str,
         stage: Stage,
         command: &[String],
@@ -270,8 +275,8 @@ impl Driver<'_> {
     /// Runs commands a second time if they fail where they worked before.
     async fn again(
         &mut self,
-        check: &Repo,
-        tree: &str,
+        check: &Workspace,
+        (tree, stage): (&str, Stage),
         before: Option<&[Outcome]>,
         after: &[Outcome],
         commands: &[CommandLine],
@@ -283,27 +288,35 @@ impl Driver<'_> {
             let regressed = find(after, &line)
                 .is_some_and(|new| !new.timed_out && !compare(old, new).regressions.is_empty());
             if regressed {
-                again.push(self.check(check, tree, Stage::Rerun, command).await?);
+                again.push(self.check(check, tree, stage, command).await?);
             }
         }
         Ok(again)
     }
 
     /// Checks the change in `snapshot` and compares with the state before it.
-    pub async fn verify_change(&mut self, snapshot: &str) -> Phase<(Verification, Vec<Outcome>)> {
+    pub async fn verify_change(&mut self, taken: &Snapshot) -> Phase<(Verification, Vec<Outcome>)> {
+        let snapshot = taken.tree.as_str();
         Box::pin(self.ensure_plan()).await?;
         let plan = self.run.test_plan.clone().unwrap_or_default();
         let check = self.checkout().await?;
-        let base = check.tree_of(&self.base()).await?;
-        let found = integrity::inspect(&check, &plan, &base, snapshot).await?;
+        let repo = self.repo();
+        let base = repo.tree_of(&self.base()).await?;
+        let found = Box::pin(integrity::inspect(&repo, &plan, &base, snapshot)).await?;
         let (mut concerns, mut original) = (found.concerns, found.original);
         let mut commands = plan.commands.clone();
         if commands.is_empty() {
             // A project without checks may gain some; there is nothing that
             // they could have replaced.
-            check.show_tree(snapshot).await?;
+            check.show(snapshot).await?;
             commands = verify::checks(check.root(), &self.engine.config.verify).commands;
-            concerns.retain(|c| c.kind == ConcernKind::ConflictMarkers);
+            concerns.retain(|c| {
+                use ConcernKind::*;
+                matches!(
+                    c.kind,
+                    ConflictMarkers | CiChanged | UnsafeLink | FilesLeftOut
+                )
+            });
             original = None;
             if !commands.is_empty() {
                 concerns.push(no_baseline(
@@ -312,9 +325,39 @@ impl Driver<'_> {
             }
         }
 
-        let first = self
-            .stage(&check, snapshot, Stage::Change, &commands)
+        concerns.extend(taken.left_out.iter().map(|path| {
+            Concern {
+                kind: ConcernKind::FilesLeftOut,
+                path: Some(path.trim_end_matches('/').into()),
+                message:
+                    "is a repository or a link of its own, so its files are not part of the change"
+                        .into(),
+                blocking: true,
+            }
+        }));
+        if self.run.metadata_changed {
+            concerns.push(Concern {
+                kind: ConcernKind::MetadataChanged,
+                path: Some(".git".into()),
+                message: "settings or hooks were changed by an agent; they were not used, and have been replaced".into(),
+                blocking: false,
+            });
+        }
+
+        // First, because running the edited tests could affect what follows.
+        let mut originals = None;
+        if let Some(tree) = &original {
+            self.event(EventKind::Note {
+                message: "Tests or their configuration were edited; checking the change against the original ones too".into(),
+            })
             .await?;
+            let done = Box::pin(self.stage(&check, tree, Stage::Original, &commands)).await?;
+            originals = Some(done.outcomes);
+        }
+        let first = Box::pin(self.stage(&check, snapshot, Stage::Change, &commands)).await?;
+        if let Some(outside) = Box::pin(self.outside(&check, snapshot, &commands)).await? {
+            concerns.push(outside);
+        }
         let stored = self.stored(Stage::Baseline, &base).await?;
         if first.setup_failed
             && let Some(setup) = first.outcomes.first()
@@ -338,37 +381,62 @@ impl Driver<'_> {
         }
         let before = baseline.as_deref();
         let reruns = self
-            .again(&check, snapshot, before, &first.outcomes, &commands)
+            .again(
+                &check,
+                (snapshot, Stage::Rerun),
+                before,
+                &first.outcomes,
+                &commands,
+            )
             .await?;
-        // If the change fails anyway, its edits to the tests did not help it.
-        let fails = first.outcomes.iter().any(|o| {
-            let old = before.and_then(|b| find(b, &o.command));
-            let new = compare(old, o).new_failures;
-            !new.is_empty() && find(&reruns, &o.command).is_none_or(|second| !second.passed)
-        });
-        let originals = match original {
-            Some(tree) if !fails => {
-                self.event(EventKind::Note {
-                    message: "Tests or their configuration were edited; checking the change against the original ones too".into(),
-                })
+        if let (Some(tree), Some(outcomes)) = (&original, &mut originals) {
+            // A test that fails now and then is no sign of anything.
+            check.show(tree).await?;
+            let again = self
+                .again(&check, (tree, Stage::Original), before, outcomes, &commands)
                 .await?;
-                Some(
-                    self.stage(&check, &tree, Stage::Original, &commands)
-                        .await?
-                        .outcomes,
-                )
+            for second in again.into_iter().filter(|o| o.passed) {
+                outcomes.retain(|o| o.command != second.command);
+                outcomes.push(second);
             }
-            _ => None,
-        };
+        }
         let verification = judge(Evidence {
             baseline: before,
             change: &first.outcomes,
             reruns: &reruns,
             original: originals.as_deref(),
+            same_tests: original.is_none(),
+            configured: plan.configured,
             concerns,
         });
         self.announce(&verification).await?;
         Ok((verification, first.outcomes))
+    }
+
+    /// Whether Python would test an installed copy instead of the change.
+    async fn outside(
+        &self,
+        check: &Workspace,
+        tree: &str,
+        commands: &[CommandLine],
+    ) -> Phase<Option<Concern>> {
+        let packages = integrity::python_packages(&self.repo(), tree).await?;
+        for command in commands {
+            let found = verify::outside_packages(check.root(), command, &packages).await;
+            if !found.is_empty() {
+                return Ok(Some(Concern {
+                    kind: ConcernKind::OutsideCode,
+                    path: None,
+                    message: format!(
+                        "`{}` imports the project from another directory, not from the change: {}",
+                        verify::display(command),
+                        found.join(", ")
+                    ),
+                    blocking: true,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     async fn announce(&self, v: &Verification) -> Phase {
@@ -388,14 +456,15 @@ impl Driver<'_> {
         let check = self.checkout().await?;
         // The newer commits are the user's own and may change the checks.
         let plan = self.plan_from(&check, target).await?;
-        let commit = check.merge_here(target, source, title).await?;
-        let tree = check.tree_of(&commit).await?;
-        let mut commands = plan.commands;
+        let repo = self.repo();
+        let (tree, _) = repo.merge(target, source).await?;
+        let commit = repo.commit(&tree, &[target, source], title).await?;
+        let (mut commands, configured) = (plan.commands, plan.configured);
         if commands.is_empty() {
+            check.show(&tree).await?;
             commands = verify::checks(check.root(), &self.engine.config.verify).commands;
         }
-        let merged = self
-            .stage(&check, &tree, Stage::Combined, &commands)
+        let merged = Box::pin(self.stage(&check, &tree, Stage::Combined, &commands))
             .await?
             .outcomes;
         // Usually nothing is worse than in the change alone. Only otherwise
@@ -404,25 +473,32 @@ impl Driver<'_> {
         let quick = judge(Evidence {
             baseline: Some(&alone),
             change: &merged,
+            configured,
             ..Default::default()
         });
         let verification =
             if quick.status.verdict() == Some(true) || quick.status == Status::Unverified {
                 quick
             } else {
-                let target_tree = check.tree_of(target).await?;
-                let by_itself = self
-                    .stage(&check, &target_tree, Stage::Target, &commands)
-                    .await?;
+                let target_tree = repo.tree_of(target).await?;
+                let by_itself =
+                    Box::pin(self.stage(&check, &target_tree, Stage::Target, &commands)).await?;
                 let before = (!by_itself.setup_failed).then_some(by_itself.outcomes);
-                check.show_tree(&tree).await?;
+                check.show(&tree).await?;
                 let reruns = self
-                    .again(&check, &tree, before.as_deref(), &merged, &commands)
+                    .again(
+                        &check,
+                        (&tree, Stage::Rerun),
+                        before.as_deref(),
+                        &merged,
+                        &commands,
+                    )
                     .await?;
                 judge(Evidence {
                     baseline: before.as_deref(),
                     change: &merged,
                     reruns: &reruns,
+                    configured,
                     ..Default::default()
                 })
             };

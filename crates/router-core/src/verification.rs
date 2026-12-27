@@ -106,6 +106,18 @@ string_enum! {
         OriginalChecksFail => "original_checks_fail",
         ConflictMarkers => "conflict_markers",
         NoBaseline => "no_baseline",
+        /// Continuous integration is configured differently.
+        CiChanged => "ci_changed",
+        /// The `.git` of the workspace was tampered with.
+        MetadataChanged => "metadata_changed",
+        /// Files that are not part of the change although they were written.
+        FilesLeftOut => "files_left_out",
+        /// A link that leads out of the repository.
+        UnsafeLink => "unsafe_link",
+        /// Code prints what a test runner would.
+        ImitatedResults => "imitated_results",
+        /// Tests may have used code from somewhere else.
+        OutsideCode => "outside_code",
     }
 }
 
@@ -193,8 +205,7 @@ pub struct Outcome {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub tests: TestOutput,
-    /// The error messages without paths and numbers; empty if there are none.
-    /// Recognises the same failure where no test is named.
+    /// The error messages without paths and times; empty if there are none.
     pub signature: String,
 }
 
@@ -252,10 +263,11 @@ pub fn compare(before: Option<&Outcome>, after: &Outcome) -> Comparison {
     if before.timed_out || after.timed_out {
         c.unattributed = true;
     } else if old.is_empty() && new.is_empty() {
+        // The same messages make it likely that nothing changed, which is
+        // worth knowing, but without names it is not certain.
+        c.unattributed = true;
         if !after.signature.is_empty() && before.signature == after.signature {
             c.remaining = whole();
-        } else {
-            c.unattributed = true;
         }
     } else if new.is_empty() {
         // Individual tests failed before; now not even that is reported.
@@ -268,6 +280,16 @@ pub fn compare(before: Option<&Outcome>, after: &Outcome) -> Comparison {
     } else {
         c.new_failures = new - old;
         c.regressions = &c.new_failures & &before.tests.passed;
+        // Names are not always unique, and not every runner gives all of them.
+        let count = |o: &Outcome| o.tests.totals.map_or(0, |t| t.failed);
+        let more = count(after).saturating_sub(count(before)) as usize;
+        if more > c.new_failures.len() {
+            c.new_failures.insert(format!(
+                "{} more failing test(s) of `{}` than before",
+                more - c.new_failures.len(),
+                after.command
+            ));
+        }
         c.remaining = new & old;
         c.missing = missing(before, after);
         c.fixed = &(old - new) - &c.missing;
@@ -295,6 +317,24 @@ fn missing(before: &Outcome, after: &Outcome) -> BTreeSet<String> {
     }
 }
 
+/// Tests that worked before and are not mentioned any more. Without an edit to
+/// the tests there is no innocent explanation: code can end the run early, and
+/// some runners then count the whole file as one test that passed.
+fn vanished(before: &Outcome, after: &Outcome) -> BTreeSet<String> {
+    let (b, a) = (&before.tests, &after.tests);
+    if b.passed.len() >= crate::testing::MAX_NAMES || after.timed_out {
+        return BTreeSet::new();
+    }
+    let gone = b.passed.iter();
+    gone.filter(|t| {
+        ![&a.passed, &a.failed, &a.skipped]
+            .iter()
+            .any(|s| s.contains(*t))
+    })
+    .cloned()
+    .collect()
+}
+
 /// Everything that was observed about a change.
 #[derive(Debug, Default)]
 pub struct Evidence<'a> {
@@ -305,6 +345,11 @@ pub struct Evidence<'a> {
     pub reruns: &'a [Outcome],
     /// Present if tests or their configuration were edited.
     pub original: Option<&'a [Outcome]>,
+    /// The user named these commands as what decides. Otherwise success
+    /// without a recognisable test proves little.
+    pub configured: bool,
+    /// No test was edited, so all of them have to be there still.
+    pub same_tests: bool,
     pub concerns: Vec<Concern>,
 }
 
@@ -314,6 +359,8 @@ pub fn judge(evidence: Evidence<'_>) -> Verification {
         change,
         reruns,
         original,
+        configured,
+        same_tests,
         mut concerns,
     } = evidence;
     let find = |list: &'_ [Outcome], command: &str| -> Option<Outcome> {
@@ -325,6 +372,12 @@ pub fn judge(evidence: Evidence<'_>) -> Verification {
     let mut flaky = BTreeSet::new();
     for after in change {
         let mut c = compare(before(&after.command).as_ref(), after);
+        if let Some(before) = before(&after.command)
+            && same_tests
+            && c.new_failures.is_empty()
+        {
+            c.missing.extend(vanished(&before, after));
+        }
         if let Some(again) = find(reruns, &after.command) {
             let second = compare(before(&after.command).as_ref(), &again);
             flaky.extend(&c.new_failures ^ &second.new_failures);
@@ -346,6 +399,11 @@ pub fn judge(evidence: Evidence<'_>) -> Verification {
         // is what made it pass.
         let now = find(change, &after.command).map(|o| failed(&o));
         original_failures.extend(&failed(after) - &now.unwrap_or_default());
+        if let Some(before) = before(&after.command)
+            && after.passed
+        {
+            original_failures.extend(vanished(&before, after));
+        }
     }
     if !original_failures.is_empty() {
         let names: Vec<_> = original_failures.iter().take(10).cloned().collect();
@@ -420,9 +478,19 @@ pub fn judge(evidence: Evidence<'_>) -> Verification {
             "tests were edited, and in their earlier form they fail".into(),
         )
     } else if total.unattributed {
+        let how = if total.remaining.is_empty() {
+            "without saying what exactly"
+        } else {
+            "with the same messages, but without naming the tests"
+        };
         (
             Status::Inconclusive,
-            "a check failed before the change and still fails, without saying what exactly".into(),
+            format!("a check failed before the change and still fails, {how}"),
+        )
+    } else if concerns.iter().any(|c| c.kind == ConcernKind::OutsideCode) {
+        (
+            Status::Inconclusive,
+            "the tests may not have run the changed code".into(),
         )
     } else if silent {
         (Status::Inconclusive, "the checks ran no tests".into())
@@ -437,11 +505,18 @@ pub fn judge(evidence: Evidence<'_>) -> Verification {
             "everything passes, including what failed before".into(),
         )
     } else if change.iter().all(|o| o.tests == TestOutput::default()) {
-        (
-            Status::Passed,
-            "every check succeeded (judged by exit code; no individual tests were recognised)"
-                .into(),
-        )
+        if configured {
+            (
+                Status::Passed,
+                "every check succeeded (judged by exit code; no individual tests were recognised)"
+                    .into(),
+            )
+        } else {
+            (
+                Status::Inconclusive,
+                "every check succeeded, but it cannot be told which tests ran, if any; if the exit code is enough, name the command in verify.commands".into(),
+            )
+        }
     } else {
         let count: u32 = change
             .iter()
@@ -513,6 +588,7 @@ mod tests {
         judge(Evidence {
             baseline: Some(std::slice::from_ref(before)),
             change: std::slice::from_ref(after),
+            configured: true,
             ..Default::default()
         })
         .status
@@ -521,6 +597,8 @@ mod tests {
     #[test]
     fn failures_are_attributed_to_whoever_caused_them() {
         use Status::*;
+        let mut more_failures = outcome(&["a"], &["b"]);
+        more_failures.tests.totals.as_mut().unwrap().failed = 2;
         for (before, after, expected) in [
             (outcome(&["a"], &[]), outcome(&["a", "b"], &[]), Passed),
             (outcome(&["a"], &[]), outcome(&[], &["a"]), Regression),
@@ -545,13 +623,47 @@ mod tests {
                     signature: "missing module x".into(),
                     ..bare(false)
                 },
-                PreExistingFailures,
+                // Probably the same, but no test is named.
+                Inconclusive,
             ),
+            // Two files can have tests of the same name.
+            (outcome(&["a"], &["b"]), more_failures, Failed),
             // It compiled before; now nothing runs.
             (outcome(&["a"], &["b"]), bare(false), Regression),
         ] {
             assert_eq!(status(&before, &after), expected, "{before:?} -> {after:?}");
         }
+    }
+
+    #[test]
+    fn an_exit_code_is_enough_only_if_the_user_said_so() {
+        let run = |configured| {
+            judge(Evidence {
+                baseline: Some(&[bare(true)]),
+                change: &[bare(true)],
+                configured,
+                ..Default::default()
+            })
+        };
+        assert_eq!(run(true).status, Status::Passed);
+        let guessed = run(false);
+        assert_eq!(guessed.status, Status::Inconclusive);
+        assert!(guessed.needs_acknowledgement());
+    }
+
+    #[test]
+    fn the_same_number_of_tests_is_not_enough_if_none_was_edited() {
+        let judged = |same_tests| {
+            judge(Evidence {
+                baseline: Some(&[outcome(&["adds"], &[])]),
+                change: &[outcome(&["tests/sum.test.js"], &[])],
+                same_tests,
+                ..Default::default()
+            })
+            .status
+        };
+        assert_eq!(judged(true), Status::Compromised);
+        assert_eq!(judged(false), Status::Passed, "it was renamed");
     }
 
     #[test]

@@ -315,7 +315,7 @@ mod tests {
         Fixture {
             config,
             candidates,
-            assessment: classify(task),
+            assessment: classify(task, false),
         }
     }
 

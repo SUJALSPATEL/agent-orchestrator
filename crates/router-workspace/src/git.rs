@@ -1,4 +1,4 @@
-//! Isolated worktrees and guarded integration.
+//! Git operations and guarded integration.
 //!
 //! The user's own working tree is only ever changed by [`Repo::fast_forward`],
 //! which moves the branch to a commit that has already been checked, or refuses.
@@ -6,8 +6,7 @@
 use crate::process::{Finished, ProcessError, ProcessSpec, resolve};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
-    hash::{DefaultHasher, Hash, Hasher},
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -48,37 +47,59 @@ pub struct Entry {
     pub id: String,
 }
 
-/// A checkout: either the user's repository or one of our worktrees.
+/// The user's repository, or files elsewhere looked at through it.
 #[derive(Debug, Clone)]
 pub struct Repo {
     root: PathBuf,
+    /// Git directory and index to use instead of what is found in `root`.
+    trusted: Option<(PathBuf, PathBuf)>,
 }
 
 impl Repo {
     /// Finds the repository containing `path`.
     pub async fn discover(path: &Path) -> Result<Self> {
-        let here = Self {
-            root: path.to_path_buf(),
-        };
+        let here = Self::at(path);
         let found = here.try_git(&["rev-parse", "--show-toplevel"]).await?;
         if !found.success() {
             return Err(GitError::NotARepository(path.to_path_buf()));
         }
-        Ok(Self {
-            root: PathBuf::from(found.stdout.trim_end_matches(['\r', '\n'])),
-        })
+        Ok(Self::at(found.stdout.trim_end_matches(['\r', '\n'])))
     }
 
-    /// Uses `root` as is, for worktrees this program created.
+    /// Uses `root` as is.
     pub fn at(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            trusted: None,
+        }
+    }
+
+    /// The files in `root`, seen with another repository's objects and
+    /// settings. Whatever `root/.git` says is not read.
+    pub(crate) fn overlay(root: &Path, git_dir: PathBuf, index: PathBuf) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            trusted: Some((git_dir, index)),
+        }
+    }
+
+    pub(crate) async fn git_dir(&self) -> Result<PathBuf> {
+        Ok(PathBuf::from(
+            self.line(&["rev-parse", "--absolute-git-dir"]).await?,
+        ))
+    }
+
+    /// Where git keeps `name`, which may be shared between worktrees.
+    pub(crate) async fn git_path(&self, name: &str) -> Result<PathBuf> {
+        let path = self.line(&["rev-parse", "--git-path", name]).await?;
+        Ok(self.root.join(path))
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    async fn try_git(&self, args: &[&str]) -> Result<Finished> {
+    pub(crate) async fn try_git(&self, args: &[&str]) -> Result<Finished> {
         self.try_git_with(args, None, None).await
     }
 
@@ -95,6 +116,29 @@ impl Repo {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_EDITOR", "true")
             .env("LC_ALL", "C");
+        if let Some((git_dir, own)) = &self.trusted {
+            // Hooks and settings for partial checkouts are for the user's own
+            // working tree.
+            spec = spec
+                .args([
+                    format!("--git-dir={}", git_dir.display()),
+                    format!("--work-tree={}", self.root.display()),
+                ])
+                .args(["-c", "core.bare=false", "-c", "core.sparseCheckout=false"])
+                .args([
+                    "-c",
+                    "core.splitIndex=false",
+                    "-c",
+                    "core.untrackedCache=false",
+                ])
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "advice.addEmbeddedRepo=false",
+                ])
+                .env("GIT_INDEX_FILE", &own.to_string_lossy());
+        }
         // Lists and diffs are parsed, so losing their beginning is not an option.
         spec.keep_output = 256 * 1024 * 1024;
         if cfg!(windows) {
@@ -109,7 +153,7 @@ impl Repo {
             .await?)
     }
 
-    async fn git(&self, args: &[&str]) -> Result<String> {
+    pub(crate) async fn git(&self, args: &[&str]) -> Result<String> {
         self.git_with(args, None, None).await
     }
 
@@ -134,7 +178,7 @@ impl Repo {
         })
     }
 
-    async fn line(&self, args: &[&str]) -> Result<String> {
+    pub(crate) async fn line(&self, args: &[&str]) -> Result<String> {
         Ok(self.git(args).await?.trim().to_string())
     }
 
@@ -207,63 +251,17 @@ impl Repo {
         .await
     }
 
-    /// Creates `branch` at `base` and checks it out in a new worktree.
-    pub async fn add_worktree(&self, path: &Path, branch: &str, base: &str) -> Result<Repo> {
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|source| ProcessError::Io {
-                    program: parent.display().to_string(),
-                    source,
-                })?;
-        }
-        self.git(&[
-            "worktree",
-            "add",
-            "-b",
-            branch,
-            &path.to_string_lossy(),
-            base,
-        ])
-        .await?;
-        Ok(Repo::at(path))
-    }
-
-    /// Stages everything in this worktree and returns the resulting tree id,
-    /// which identifies the exact content that was tested and reviewed.
-    pub async fn snapshot(&self) -> Result<String> {
-        self.git(&["add", "--all"]).await?;
-        self.line(&["write-tree"]).await
-    }
-
-    /// The tree of the last snapshot, without taking a new one.
-    pub async fn staged_tree(&self) -> Result<String> {
-        self.line(&["write-tree"]).await
-    }
-
-    /// Changes whenever a file in the worktree does, for detecting
-    /// modifications by agents that are supposed to only read.
-    pub async fn fingerprint(&self) -> Result<u64> {
-        let mut hasher = DefaultHasher::new();
-        self.head().await?.hash(&mut hasher);
-        self.git(&["diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD"])
-            .await?
-            .hash(&mut hasher);
-        let untracked = self
-            .git(&["ls-files", "--others", "--exclude-standard", "-z"])
-            .await?;
-        for path in untracked.split('\0').filter(|p| !p.is_empty()) {
-            path.hash(&mut hasher);
-            if let Ok(meta) = std::fs::symlink_metadata(self.root.join(path)) {
-                (meta.len(), meta.modified().ok()).hash(&mut hasher);
-            }
-        }
-        Ok(hasher.finish())
-    }
-
-    /// Changes between `base` and the last [`snapshot`](Self::snapshot).
+    /// Changes between `base` and the index.
     pub async fn diff(&self, base: &str) -> Result<String> {
-        self.git(&[
+        let changed = self.changed_files(base).await?;
+        let own = format!("--attr-source={base}");
+        let mut args = Vec::new();
+        // The change could otherwise declare its own code to be binary, which
+        // hides it from whoever reviews it.
+        if changed.iter().any(|f| f.path.ends_with(".gitattributes")) {
+            args.push(own.as_str());
+        }
+        args.extend([
             "diff",
             "--cached",
             "--no-ext-diff",
@@ -271,8 +269,8 @@ impl Repo {
             "--no-color",
             "--no-renames",
             base,
-        ])
-        .await
+        ]);
+        self.git(&args).await
     }
 
     pub async fn changed_files(&self, base: &str) -> Result<Vec<ChangedFile>> {
@@ -298,18 +296,50 @@ impl Repo {
             .collect())
     }
 
-    /// Commits exactly `tree`, which must be the current snapshot. Hooks run,
-    /// but may not alter what was approved.
-    pub async fn commit_tree(&self, tree: &str, message: &str) -> Result<String> {
-        if self.line(&["rev-parse", "HEAD^{tree}"]).await? != tree {
-            self.git(&["commit", "--quiet", "-m", message]).await?;
+    /// Makes a commit of exactly `tree`. Hooks do not run: agents can edit
+    /// those that are part of the repository, and they could alter what was
+    /// approved.
+    pub async fn commit(&self, tree: &str, parents: &[&str], message: &str) -> Result<String> {
+        let mut args = vec!["commit-tree", tree];
+        for parent in parents {
+            args.extend(["-p", parent]);
         }
-        if self.line(&["rev-parse", "HEAD^{tree}"]).await? != tree {
-            return Err(GitError::Refused(
-                "a commit hook changed the approved content; inspect the worktree".into(),
-            ));
+        let sign = self.config_value("commit.gpgsign").await?;
+        if sign
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"))
+        {
+            args.push("-S");
         }
-        self.head().await
+        args.extend(["-F", "-"]);
+        let id = self.git_with(&args, Some(message), None).await?;
+        Ok(id.trim().to_string())
+    }
+
+    /// Commits `tree` on top of `base` as the branch of a run. Doing so again
+    /// changes nothing.
+    pub async fn commit_on_branch(
+        &self,
+        branch: &str,
+        base: &str,
+        tree: &str,
+        message: &str,
+    ) -> Result<String> {
+        own_branch(branch)?;
+        let old = self.branch_head(branch).await?;
+        if let Some(old) = &old
+            && self
+                .line(&["rev-parse", &format!("{old}^{{tree}}")])
+                .await?
+                == tree
+            && self.line(&["log", "-1", "--format=%P", old]).await? == base
+        {
+            return Ok(old.clone());
+        }
+        let commit = self.commit(tree, &[base], message).await?;
+        let name = format!("refs/heads/{branch}");
+        let old = old.unwrap_or_else(|| "0".repeat(commit.len()));
+        self.git(&["update-ref", &name, &commit, &old]).await?;
+        Ok(commit)
     }
 
     pub async fn config_value(&self, name: &str) -> Result<Option<String>> {
@@ -321,10 +351,9 @@ impl Repo {
     /// Publishes one commit as a branch of its own. Never replaces commits
     /// that are there already, and moves no other branch.
     pub async fn publish(&self, remote: &str, commit: &str, branch: &str) -> Result<()> {
-        if !branch.starts_with("router/") || remote.starts_with('-') {
-            return Err(GitError::Refused(format!(
-                "'{branch}' is not a branch of this program"
-            )));
+        own_branch(branch)?;
+        if remote.starts_with('-') {
+            return Err(GitError::Refused(format!("'{remote}' is not a remote")));
         }
         let target = format!("{commit}:refs/heads/{branch}");
         self.git(&["push", "--quiet", "--no-follow-tags", remote, &target])
@@ -354,32 +383,29 @@ impl Repo {
             .await
     }
 
-    /// Files in which merging two commits conflicts.
-    pub async fn conflicts(&self, ours: &str, theirs: &str) -> Result<Vec<String>> {
+    /// Merges two commits without touching any files. Returns the resulting
+    /// tree and the files in which it contains conflict markers.
+    pub async fn merge(&self, ours: &str, theirs: &str) -> Result<(String, Vec<String>)> {
         let merge = self
             .try_git(&[
                 "merge-tree",
                 "--write-tree",
                 "--name-only",
                 "--no-messages",
+                "-z",
                 ours,
                 theirs,
             ])
             .await?;
-        match merge.exit_code {
-            Some(0) => Ok(vec![]),
-            Some(1) => Ok(merge
-                .stdout
-                .lines()
-                .skip(1)
-                .filter(|l| !l.is_empty())
-                .map(String::from)
-                .collect()),
-            _ => Err(GitError::Failed {
+        if !matches!(merge.exit_code, Some(0 | 1)) {
+            return Err(GitError::Failed {
                 command: "merge-tree".into(),
                 message: merge.stderr.trim().into(),
-            }),
+            });
         }
+        let mut fields = merge.stdout.split('\0').filter(|f| !f.is_empty());
+        let tree = fields.next().unwrap_or_default().trim().to_string();
+        Ok((tree, fields.map(String::from).collect()))
     }
 
     /// Checks that the checked-out branch is `target` and can be moved to
@@ -421,16 +447,31 @@ impl Repo {
             .git(&["diff", "--name-only", "--no-renames", "-z", &range])
             .await?;
         let dirty = self.dirty_files().await?;
+        let files: Vec<_> = files.split('\0').filter(|f| !f.is_empty()).collect();
         let overlap: Vec<_> = files
-            .split('\0')
-            .filter(|f| !f.is_empty() && dirty.iter().any(|d| d == f))
+            .iter()
+            .copied()
+            .filter(|f| dirty.iter().any(|d| d == f))
             .collect();
-        if overlap.is_empty() {
+        if !overlap.is_empty() {
+            return refuse(format!(
+                "you have uncommitted changes to {}",
+                overlap.join(", ")
+            ));
+        }
+        // Git overwrites ignored files without a word.
+        let known = self.git(&["ls-files", "-z"]).await?;
+        let known: BTreeSet<_> = known.split('\0').collect();
+        let hidden: Vec<_> = files
+            .into_iter()
+            .filter(|f| !known.contains(f) && self.root.join(f).symlink_metadata().is_ok())
+            .collect();
+        if hidden.is_empty() {
             Ok(())
         } else {
             refuse(format!(
-                "you have uncommitted changes to {}",
-                overlap.join(", ")
+                "the change adds files that you already have and that git ignores: {}; move them away first",
+                hidden.join(", ")
             ))
         }
     }
@@ -443,93 +484,18 @@ impl Repo {
         if self.head().await? != from {
             return Err(GitError::Refused(format!("'{target}' has just changed")));
         }
-        self.git(&["merge", "--ff-only", "--quiet", commit]).await?;
-        Ok(())
-    }
-
-    // ---- checkouts for checking ------------------------------------------
-
-    /// Creates a worktree without a branch, for running checks.
-    pub async fn add_checkout(&self, path: &Path, commit: &str) -> Result<Repo> {
         self.git(&[
-            "worktree",
-            "add",
-            "--detach",
-            &path.to_string_lossy(),
+            "-c",
+            "merge.ff=true",
+            "merge",
+            "--ff-only",
+            "--no-overwrite-ignore",
+            "--no-edit",
+            "--quiet",
             commit,
         ])
         .await?;
-        Ok(Repo::at(path))
-    }
-
-    /// Makes the files of a checking worktree equal to `tree`. Ignored files,
-    /// such as installed dependencies and build caches, are kept.
-    ///
-    /// Only for worktrees made by [`add_checkout`](Self::add_checkout): files
-    /// left behind by earlier checks are deleted.
-    pub async fn show_tree(&self, tree: &str) -> Result<()> {
-        // Files are deleted below, so be certain of where this is.
-        if self.root.join(".git").is_dir() || !self.root.join(".git").exists() {
-            return Err(GitError::Refused(format!(
-                "{} is not a separate worktree",
-                self.root.display()
-            )));
-        }
-        self.git(&["read-tree", "--reset", "-u", tree]).await?;
-        let left = self
-            .git(&["ls-files", "--others", "--exclude-standard", "-z"])
-            .await?;
-        // Installed packages, in projects that forgot to ignore them.
-        let installed = |p: &str| p.split('/').any(|part| part == "node_modules");
-        for path in left.split('\0').filter(|p| !p.is_empty() && !installed(p)) {
-            let path = self.root.join(path);
-            // A repository created by a test is listed as one directory.
-            let removed = if path.is_dir() && !path.is_symlink() {
-                std::fs::remove_dir_all(&path)
-            } else {
-                std::fs::remove_file(&path)
-            };
-            removed.map_err(|source| ProcessError::Io {
-                program: path.display().to_string(),
-                source,
-            })?;
-        }
         Ok(())
-    }
-
-    /// Merges `branch` onto `target` in a checking worktree and returns the
-    /// resulting commit. The caller makes sure that it does not conflict.
-    pub async fn merge_here(&self, target: &str, branch: &str, message: &str) -> Result<String> {
-        self.show_tree(target).await?;
-        self.git(&["checkout", "--quiet", "--detach", target])
-            .await?;
-        self.git(&["merge", "--quiet", "--no-edit", "-m", message, branch])
-            .await?;
-        self.head().await
-    }
-
-    /// The commit being merged into this worktree, if a merge is unfinished.
-    pub async fn merging(&self) -> Result<Option<String>> {
-        let done = self
-            .try_git(&["rev-parse", "--quiet", "--verify", "MERGE_HEAD^{commit}"])
-            .await?;
-        Ok(done.success().then(|| done.stdout.trim().to_string()))
-    }
-
-    /// Brings newer commits into a run's worktree, leaving conflict markers
-    /// for the next agent where they do not fit. Returns the files concerned.
-    pub async fn merge_into_worktree(&self, commit: &str) -> Result<Vec<String>> {
-        let conflicts = self.conflicts("HEAD", commit).await?;
-        let merged = self
-            .try_git(&["merge", "--quiet", "--no-commit", "--no-ff", commit])
-            .await?;
-        if !merged.success() && conflicts.is_empty() {
-            return Err(GitError::Failed {
-                command: "merge".into(),
-                message: merged.stderr.trim().into(),
-            });
-        }
-        Ok(conflicts)
     }
 
     /// Every file of a commit or tree, with its mode and object id.
@@ -596,8 +562,11 @@ impl Repo {
         tree: &str,
         edits: &BTreeMap<String, Option<Entry>>,
     ) -> Result<String> {
-        let git_dir = PathBuf::from(self.line(&["rev-parse", "--absolute-git-dir"]).await?);
-        let index = git_dir.join("router-index");
+        // Not shared with other runs, which may be doing the same.
+        let index = match &self.trusted {
+            Some((_, own)) => own.with_extension("edit"),
+            None => self.git_dir().await?.join("router-index"),
+        };
         self.git_with(&["read-tree", tree], None, Some(&index))
             .await?;
         // A removal is an entry with mode 0; the id only has to look like one.
@@ -620,34 +589,45 @@ impl Repo {
         Ok(new.trim().to_string())
     }
 
-    /// Deletes a worktree made by [`add_checkout`](Self::add_checkout).
-    pub async fn remove_checkout(&self, path: &Path) -> Result<()> {
-        if path.exists() {
-            self.git(&["worktree", "remove", "--force", &path.to_string_lossy()])
-                .await?;
+    /// Makes the repository forget a worktree that an earlier version of this
+    /// program registered. `git worktree prune` would also forget those of the
+    /// user that are just not reachable at the moment.
+    pub async fn unregister(&self, worktree: &Path) -> Result<()> {
+        // Resolved while it exists, because one path can be written in two ways.
+        let plain = |p: &Path| {
+            let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            let text = p.to_string_lossy().replace('\\', "/").to_lowercase();
+            text.trim_start_matches("//?/").to_string()
+        };
+        let own = plain(worktree);
+        let list = self.git_path("worktrees").await?;
+        let entries = std::fs::read_dir(&list).into_iter().flatten().flatten();
+        for entry in entries.map(|e| e.path()) {
+            let place = std::fs::read_to_string(entry.join("gitdir")).unwrap_or_default();
+            if Path::new(place.trim()).parent().map(plain) == Some(own.clone()) {
+                crate::workspace::forget(&entry)?;
+            }
         }
         Ok(())
     }
 
-    /// Deletes a worktree created by [`add_worktree`](Self::add_worktree) and
-    /// its branch, including any work in it.
-    pub async fn remove_worktree(&self, path: &Path, branch: &str) -> Result<()> {
-        if path.exists() {
-            self.git(&["worktree", "remove", "--force", &path.to_string_lossy()])
-                .await?;
-        } else {
-            self.git(&["worktree", "prune"]).await?;
-        }
-        let reference = format!("refs/heads/{branch}");
-        if self
-            .try_git(&["show-ref", "--verify", "--quiet", &reference])
-            .await?
-            .success()
-        {
+    /// Deletes the branch of a run.
+    pub async fn remove_branch(&self, branch: &str) -> Result<()> {
+        own_branch(branch)?;
+        if self.branch_head(branch).await?.is_some() {
             self.git(&["branch", "-D", "--", branch]).await?;
         }
         Ok(())
     }
+}
+
+fn own_branch(branch: &str) -> Result<()> {
+    if branch.starts_with("router/") {
+        return Ok(());
+    }
+    Err(GitError::Refused(format!(
+        "'{branch}' is not a branch of this program"
+    )))
 }
 
 /// The installed git version, if git can be run.

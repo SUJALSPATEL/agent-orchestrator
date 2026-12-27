@@ -3,7 +3,7 @@
 
 use crate::{
     driver::{Driver, Halt, Phase, millis},
-    engine::worktree,
+    engine::open,
 };
 use router_agents::{AgentContext, AgentError, AgentEvent, AgentReport, AgentTask};
 use router_core::{
@@ -249,7 +249,7 @@ impl Driver<'_> {
         let Some(agent) = engine.registry.get(id) else {
             return Err(Halt::Attention(format!("agent '{id}' is not registered")));
         };
-        let tree = worktree(&self.run)?;
+        let tree = open(&self.run).await?;
         let mut step = StepRecord {
             id: Uuid::new_v4(),
             run_id: self.run.id,
@@ -283,7 +283,7 @@ impl Driver<'_> {
         let before = if role.writes() {
             None
         } else {
-            Some(tree.fingerprint().await?)
+            Some(tree.before().await?)
         };
         // An agent that already worked on this code can continue its session.
         let (resume_session, latest_author) =
@@ -369,12 +369,20 @@ impl Driver<'_> {
             )));
         }
         if let Some(before) = before
-            && tree.fingerprint().await? != before
+            && tree.undo(&before).await?
         {
             // Reported by git, not by the agent.
             report.result = Err(AgentError::Failed(
-                "it modified files although its role is read-only".into(),
+                "it modified files although its role is read-only; they were restored".into(),
             ));
+        }
+        if tree.metadata_was_changed()
+            && let Some(info) = self.run.workspace.clone()
+        {
+            tree.reset_metadata(&info.branch, &info.base_commit).await?;
+            self.run.metadata_changed = true;
+            self.warn("An agent changed settings or hooks in the `.git` of its directory. They have no effect and were replaced")
+                .await?;
         }
         if report.cost == Cost::Unknown {
             let used = report.model.as_ref().or(step.model.as_ref());

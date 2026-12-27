@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Beyond this many names only the totals are compared.
-const MAX_NAMES: usize = 5000;
+pub const MAX_NAMES: usize = 5000;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Totals {
