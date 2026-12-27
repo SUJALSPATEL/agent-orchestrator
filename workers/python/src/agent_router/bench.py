@@ -1036,7 +1036,9 @@ def main() -> None:
         "variants", nargs="+", type=Variant.parse, metavar="profile:X|agent:X|direct:X"
     )
     ready.add_argument("--router", default="router", help="path of the router program")
-    images = commands.add_parser("image", help="build what agents run in; downloads about 0.4 GB")
+    images = commands.add_parser(
+        "image", help="build what agents run in; downloads about 0.3 GB, fills 1.7 GB"
+    )
     images.add_argument("suite", type=Path, help="directory containing suite.toml")
     images.add_argument("--plan", action="store_true", help="only say what would be built")
     login = commands.add_parser("login", help="sign an agent in for isolated runs only")

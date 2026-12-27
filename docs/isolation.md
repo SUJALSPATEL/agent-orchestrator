@@ -54,9 +54,10 @@ the unmodified `codex` from npm.
 
 ### Space
 
-An image takes about 1 GB, and Docker also keeps the compressed download. A build needs up to
-1.9 GB in between. `image` refuses to start if less than 1 GB would stay free, so the first
-one needs **2.9 GB** on the drive where Docker keeps its data. Tasks with other packages need
+Building the first image filled 1.7 GB on Linux, where [CI](../.github/workflows/ci.yml) measures it
+each time, and that stays: the unpacked image, the 0.3 GB that were downloaded for it, and the
+cache of the build. `image` allows for 1.9 GB and refuses to start if less than 1 GB would stay
+free after that, so it wants **2.9 GB** on the drive where Docker keeps its data. Tasks with other packages need
 another image, which shares all but the packages: up to 0.5 GB while it is built. `history` has
 four of them; a single `--task` needs one.
 

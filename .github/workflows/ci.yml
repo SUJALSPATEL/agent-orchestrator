@@ -85,6 +85,26 @@ jobs:
       - run: uv run pytest
 
   # Attacks the containers of benchmarks, also with the real Codex, but without a model.
+  history:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: git clone --quiet https://github.com/SUJALSPATEL/Skimroom ../Skimroom && cd ../Skimroom && npm ci --no-audit --no-fund
+      - run: pip install uv && uv sync --locked
+        working-directory: workers/python
+      - name: every task can be solved but is not solved yet
+        working-directory: workers/python
+        shell: bash
+        run: |
+          set -o pipefail
+          uv run router-bench check suites/history --sources ../../.. --jobs 3 2>&1 | tee check.txt ||
+            { tail -c 1500 check.txt | paste -sd'~' - | sed 's/~/%0A/g; s/^/::error::/'; exit 1; }
   isolation:
     runs-on: ubuntu-latest
     env:
@@ -109,9 +129,9 @@ jobs:
           uv run router-bench image suites/basics
           kill $watch
           image=$(docker image ls --quiet --filter label=router-bench.recipe | head -1)
-          unpacked=$(docker image inspect --format '{{.Size}}' "$image")
+          unpacked=$(docker run --rm --entrypoint du "$image" -xsm / | cut -f1)
           packed=$(docker save "$image" | gzip -1 | wc -c)
-          echo "::notice::image: $((unpacked / 1000000)) MB unpacked, about $((packed / 1000000)) MB packed;" \
+          echo "::notice::image: $unpacked MiB unpacked, about $((packed / 1000000)) MB packed;" \
             "disk use grew by at most $(($(cat peak) - before)) MiB, in the end $(($(used) - before)) MiB"
       - name: attack the boundary
         working-directory: workers/python
