@@ -694,7 +694,7 @@ async fn a_repair_starts_from_an_excerpt_and_can_read_the_complete_output() {
 if (!require("fs").readFileSync("value.txt", "utf8").includes("good")) {
   console.log("AssertionError: value is not good");
   for (let i = 0; i < 5000; i++) console.log(`cleaning ${i}`);
-  process.exit(1);
+  process.exitCode = 1; // Unlike exit(), lets everything be written.
 }"#,
     );
     world.commit("check").await;

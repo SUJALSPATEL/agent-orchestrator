@@ -326,7 +326,9 @@ impl Engine {
     pub async fn cancel(&self, id: Uuid) -> Result<bool, EngineError> {
         // Whoever is driving the run cancels it, so that agents are ended too.
         // If that process has died, nobody will: then its lease runs out.
+        let mut asked = false;
         while self.store.request_cancel(id).await? {
+            asked = true;
             tokio::time::sleep(Duration::from_millis(200)).await;
             let state = self.store.get_run(id).await?.run.state;
             if !state.is_active() {
@@ -346,7 +348,8 @@ impl Engine {
         };
         self.store.release(&lease).await?;
         outcome?;
-        Ok(can)
+        // It may have followed the request just before the lease was taken.
+        Ok(can || (asked && run.state == RunState::Cancelled))
     }
 
     pub async fn diff(&self, run: &RunRecord) -> Result<(Vec<ChangedFile>, String), EngineError> {

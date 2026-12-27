@@ -38,7 +38,10 @@ def test_a_commit_becomes_a_task_that_does_not_reveal_it(tmp_path):
     (clone / ".gitignore").write_text("installed/\n")
     commit("Before")
     for part in ("solution", "grading"):
-        shutil.copytree(SUITE / "off_by_one" / part, clone, dirs_exist_ok=True)
+        # With new times: git takes files of the same size and time to be the same.
+        shutil.copytree(
+            SUITE / "off_by_one" / part, clone, dirs_exist_ok=True, copy_function=shutil.copyfile
+        )
     commit("The solution")
     (clone / "installed").mkdir()
     (clone / "installed" / "package").write_text("x")
