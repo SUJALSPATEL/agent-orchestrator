@@ -5,10 +5,9 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates git python3 ripgrep \
  && rm -rf /var/lib/apt/lists/*
 
-# The worker with its lock file, without the agents that are not supported here.
+# The worker, with the agents that are supported here: `image.py` leaves out the others.
 COPY worker /opt/worker
-RUN cd /opt/worker && npm ci --omit=dev --no-audit --no-fund \
- && rm -rf node_modules/@anthropic-ai/claude-agent-sdk-* /root/.npm
+RUN cd /opt/worker && npm ci --omit=dev --no-audit --no-fund && rm -rf /root/.npm
 
 # Packages of the project, as its own lock file states them. No code of the project.
 COPY project /deps

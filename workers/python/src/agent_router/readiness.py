@@ -21,7 +21,17 @@ class Check(BaseModel):
     name: str
     status: Literal["passed", "failed", "unverified"]
     detail: str = ""
+    how: Literal["local", "network"] = "local"
+    """`network`: a connection to the agent's service was opened, and nothing sent. No
+    condition is ever looked at by means of a model."""
 
+
+ONLY_A_SESSION_SHOWS = (
+    "that the service accepts the sign-in, and has allowance left",
+    "that the agent works through the gateway from start to end",
+    "that the result of a real model arrives in the workspace and is graded",
+)
+"""What `ready` does not claim. The first attempt of a real agent is the test for it."""
 
 CONDITIONS = (
     "benchmark version",
@@ -30,13 +40,16 @@ CONDITIONS = (
     "workspace",
     "agents",
     "runtime",
+    "sign-in",
     "configuration",
     "reference isolation",
     "hidden test isolation",
     "file system isolation",
     "network isolation",
     "agent process",
+    "way to the service",
 )
+ISOLATION = tuple(name for name in CONDITIONS if name.endswith("isolation"))
 
 
 class Unverified(Exception):
@@ -67,7 +80,8 @@ class Readiness(BaseModel):
             status, detail = "failed", str(e)
         except Exception as e:
             status, detail = "unverified", str(e) or type(e).__name__
-        self.checks.append(Check(name=name, status=status, detail=detail[:600]))  # type: ignore[arg-type]
+        how = "network" if name == "way to the service" else "local"
+        self.checks.append(Check(name=name, status=status, detail=detail[:600], how=how))  # type: ignore[arg-type]
 
 
 def demand(condition: object, otherwise: str) -> None:
@@ -257,12 +271,23 @@ def examine(
     """`cell` is what the agents would get, or None because of what is `missing`."""
     result = Readiness()
     providers = cell.providers if cell else isolation.PROVIDERS
+
+    def each(show: Callable[[isolation.Cell, str], str]) -> str:
+        known(cell, missing)
+        assert cell is not None
+        demand(cell.providers, "none of the agents is supported")
+        return "; ".join(
+            show(cell, name) if provider.login or show is isolation.reachable else f"{name}: none"
+            for name, provider in cell.providers.items()
+        )
+
     result.look("benchmark version", lambda: version(folder, suite))
     result.look("task specification", lambda: task_specification(folder, suite, task, spec))
     result.look("baseline snapshot", lambda: baseline(repo, spec))
     result.look("workspace", lambda: workspace(repo))
     result.look("agents", lambda: supported(agents, providers))
     result.look("runtime", lambda: runtime(router, repo, env, cell, missing))
+    result.look("sign-in", lambda: each(isolation.signed_in))
     result.look("configuration", lambda: configuration(router, repo, env, agents))
     plain: list[isolation.Finding] = []
     own: list[isolation.Finding] = []
@@ -279,7 +304,8 @@ def examine(
         known(not problem, problem)
         return judge(findings, name)
 
-    for name in CONDITIONS[7:11]:
+    for name in ISOLATION:
         result.look(name, lambda name=name: outcome(plain, name))
     result.look("agent process", lambda: outcome(own))
+    result.look("way to the service", lambda: each(isolation.reachable))
     return result

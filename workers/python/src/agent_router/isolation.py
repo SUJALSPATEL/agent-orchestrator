@@ -21,11 +21,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
-import time
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
 
@@ -46,21 +46,44 @@ class Provider(BaseModel):
     """The only ones that can be reached. Empty: no network at all."""
     login: str = ""
     """File with the agent's own sign-in, in its volume and in its home."""
+    settings: dict[str, str] = {}
+    """Files that the agent's home starts with, besides the sign-in."""
     sign_in: list[str] = []
     """What the user runs once to create it."""
+    sign_out: list[str] = []
+    status: list[str] = []
+    """Says without a network which sign-in there is."""
+    subscription: str = ""
+    """What `status` says about one that a subscription covers. Others are refused."""
+    keep: list[str] = []
+    """Stores the sign-in /state/LOGIN as /login/LOGIN if it is a renewed one."""
+    scan: list[str] = []
+    """Prints `clean` if no secret of the sign-ins is in a file below /scan."""
     env: dict[str, str] = {}
     rehearsal: list[str] = []
     """Lets the agent's real program run a command without its service."""
     capabilities: list[str] = ["file_editing"]
 
 
+CODEX = ["node", "/opt/worker/node_modules/@openai/codex/bin/codex.js"]
+# Official settings: https://learn.chatgpt.com/docs/auth. An API key would be paid by use.
+CODEX_SETTINGS = 'cli_auth_credentials_store = "file"\nforced_login_method = "chatgpt"\n'
+SIGN_IN = ["node", "/opt/worker/src/signin.ts"]
+
 PROVIDERS = {
     "codex": Provider(
         command=["node", "/opt/worker/src/main.ts"],
-        hosts=["chatgpt.com", "auth.openai.com", "api.openai.com"],
+        # What a session of a subscription and its renewal need. Not api.openai.com, which
+        # is for keys.
+        hosts=["chatgpt.com", "auth.openai.com"],
         login="auth.json",
-        sign_in=["node", "/opt/worker/node_modules/@openai/codex/bin/codex.js",
-                 "login", "--device-auth"],
+        settings={"config.toml": CODEX_SETTINGS},
+        sign_in=[*CODEX, "login", "--device-auth"],
+        sign_out=[*CODEX, "logout"],
+        status=[*CODEX, "login", "status"],
+        subscription="ChatGPT",
+        keep=[*SIGN_IN, "keep", "/state/auth.json", "/login/auth.json"],
+        scan=[*SIGN_IN, "scan", "/scan", "/state/auth.json", "/login/auth.json"],
         env={"CODEX_HOME": "/state", "NO_PROXY": "127.0.0.1"},
         rehearsal=["node", "/opt/worker/src/rehearsal.ts"],
         capabilities=["streaming", "tool_execution", "file_editing", "read_only_mode",
@@ -69,8 +92,8 @@ PROVIDERS = {
 }  # fmt: skip
 
 UNSUPPORTED = {
-    "claude": "its program is not part of the isolated image, and its sign-in for a "
-    "subscription has not been tried there",
+    "claude": "docs/isolation.md says what is missing; until all of it has been shown to "
+    "work there, it does not start",
 }
 
 
@@ -264,46 +287,198 @@ def volume(name: str) -> str:
     return f"{LABEL}-login-{name}"
 
 
+@contextmanager
+def held(name: str) -> Iterator[bool]:
+    """Whether nobody else on this computer holds `name`, and then it is held until the
+    end. The system releases it if this process dies."""
+    folder = Path(tempfile.gettempdir()) / f"{LABEL}-locks"
+    folder.mkdir(exist_ok=True)
+    with (folder / f"{name}.lock").open("a+b") as file:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                file.seek(0)
+                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            free = True
+        except OSError:
+            free = False
+        # Closing the file releases it.
+        yield free
+
+
+def trusted(image: str, command: list[str], *options: str) -> subprocess.CompletedProcess[str]:
+    """A container without a network that handles sign-ins. Nothing that an agent wrote
+    is executed in there. It needs root to give files to others, and no other right."""
+    return docker(
+        "run", "--rm", "--user=0:0", "--network=none", *RESTRICTIONS, "--cap-add=CHOWN",
+        "--cap-add=DAC_OVERRIDE", "--cap-add=FOWNER", *options, f"--entrypoint={command[0]}",
+        image, *command[1:], timeout=120,
+    )  # fmt: skip
+
+
+def mounted(source: str, target: str, writable: bool = False) -> str:
+    return f"--mount=type=volume,src={source},dst={target}{'' if writable else ',readonly'}"
+
+
 def state(cell: Cell, name: str, provider: Provider) -> list[str]:
     """The agent's home for this attempt. Its own sign-in is copied there; what earlier
-    attempts have left behind, such as logs of their sessions, is not."""
+    attempts have left behind, such as logs of their sessions, is not. Only containers of
+    this agent get it: neither checks nor the evaluator nor the gateway."""
     if not provider.login:
         return []
     if docker("volume", "inspect", volume(name)).returncode != 0:
         raise RuntimeError(f"{name} is not signed in there; run `router-bench login {name}`")
     home = cell.name(f"state-{name}")
     if docker("volume", "inspect", home).returncode != 0:
-        must(docker("volume", "create", f"--label={LABEL}={cell.attempt}", home))
-        copy = f"cp /login/{provider.login} /state/ && chown -R {user()} /state && chmod 700 /state"
-        must(docker(
-            "run", "--rm", "--network=none", "--pull=never", "--entrypoint=/bin/sh",
-            f"--mount=type=volume,src={volume(name)},dst=/login,readonly",
-            f"--mount=type=volume,src={home},dst=/state", cell.image, "-c", copy,
-        ))  # fmt: skip
-    return [f"--mount=type=volume,src={home},dst=/state"]
+        labels = {LABEL: cell.attempt, f"{LABEL}.agent": name, f"{LABEL}.image": cell.image}
+        options = [f"--label={k}={v}" for k, v in labels.items()]
+        must(docker("volume", "create", *options, home))
+        script = f'cp "/login/{provider.login}" /state/ && chmod 600 "/state/{provider.login}"'
+        for file, text in provider.settings.items():
+            script += f" && printf '%s' '{text}' > '/state/{file}'"
+        script += f" && chmod 700 /state && chown -R {user()} /state"
+        mounts = [mounted(volume(name), "/login"), mounted(home, "/state", True)]
+        must(trusted(cell.image, ["sh", "-c", script], *mounts))
+    return [mounted(home, "/state", True)]
 
 
-def close(cell: Cell) -> list[str]:
-    """Ends whatever still runs for the attempt and removes what it has used. Returns
-    what could not be removed."""
-    mine = f"label={LABEL}={cell.attempt}"
+def signed_in(cell: Cell, name: str) -> str:
+    """What the agent says about its sign-in in the container. Asks nobody else, so
+    whether the service still accepts it shows only in a session."""
+    provider = cell.providers[name]
+    mounts = [f"--tmpfs={WORK}:mode=1777", *state(cell, name, provider)]
+    line = confined(cell, "status", provider.status, mounts, env=provider.env)
+    done = subprocess.run(
+        line, stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+        encoding="utf-8", errors="replace",
+    )  # fmt: skip
+    said = f"{done.stdout}\n{done.stderr}"
+    if done.returncode != 0:
+        raise AssertionError(f"{name} is not signed in; run `router-bench login {name}`")
+    if provider.subscription not in said or "API key" in said:
+        raise AssertionError(f"{name} is not signed in with a subscription")
+    return f"{name} has a sign-in of a subscription of its own"
+
+
+# Runs in the agent's network. A host that answers shows that the gateway lets it through.
+REACH = """const http = require("http"), proxy = new URL(process.env.HTTPS_PROXY);
+const ask = (host) => new Promise((done) => {
+  const request = http.request({ host: proxy.hostname, port: proxy.port, method: "CONNECT",
+    path: host + ":443", timeout: 15000 });
+  request.on("connect", (answer, socket) => { socket.destroy(); done(answer.statusCode === 200); })
+    .on("error", () => done(false)).on("timeout", () => { request.destroy(); done(false); }).end();
+});
+Promise.all(process.argv.slice(1).map(async (host) => {
+  if (!(await ask(host))) console.log(host);
+})).then(() => console.log("done"));"""
+
+
+def reachable(cell: Cell, name: str) -> str:
+    """Whether the way to the agent's service is open. Opens connections and closes them:
+    no sign-in is there, and nothing is sent."""
+    provider = cell.providers[name]
+    if not provider.hosts:
+        return f"{name} needs no service"
+    door = Door(cell, provider)
+    command = ["node", "-e", REACH, *provider.hosts]
+    line = confined(
+        cell, "reach", command, [f"--tmpfs={WORK}:mode=1777"], door.network, env=door.env
+    )
+    done = subprocess.run(
+        line, stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+        encoding="utf-8", errors="replace",
+    )  # fmt: skip
+    *closed, last = done.stdout.split() or [""]
+    if last != "done":
+        raise RuntimeError(f"could not be tried: {done.stderr.strip()[-300:]}")
+    if closed:
+        raise AssertionError(f"no way to {', '.join(closed)}")
+    return f"connections to {', '.join(provider.hosts)} can be opened"
+
+
+def end(attempt: str) -> None:
+    """Ends every container of the attempt. Stopping the program that started one does
+    not stop the container, which could go on writing."""
+    mine = f"label={LABEL}={attempt}"
+    if found := docker("container", "ls", "--all", "--quiet", "--filter", mine).stdout.split():
+        docker("container", "rm", "--force", *found)
+    if docker("container", "ls", "--quiet", "--filter", mine).stdout.strip():
+        raise RuntimeError("a container of the attempt cannot be ended")
+
+
+def leaked(cell: Cell) -> str:
+    """Why nothing of the attempt may be kept, or nothing. An agent's commands can read
+    its sign-in, so they could have written it into the change or into a log."""
     for name, provider in cell.providers.items():
-        home = cell.name(f"state-{name}")
-        if provider.login and docker("volume", "inspect", home).returncode == 0:
+        if not provider.login:
+            continue
+        mounts = [
+            mounted(cell.name(f"state-{name}"), "/state"), mounted(volume(name), "/login"),
+            bind(cell, cell.folder, "/scan"),
+        ]  # fmt: skip
+        done = trusted(cell.image, provider.scan, *mounts)
+        if done.returncode != 0:
+            return f"whether the sign-in of {name} was written somewhere could not be checked"
+        if done.stdout.strip() != "clean":
+            return (
+                f"the sign-in of {name} was written into files of the attempt "
+                f"({done.stdout.strip()}); end all its sessions in your account, then run "
+                f"`router-bench logout {name}` and sign in again"
+            )
+    return ""
+
+
+def close(attempt: str, providers: dict[str, Provider] | None = None) -> list[str]:
+    """Ends whatever still runs for the attempt and removes what it has used. Returns
+    what needs attention."""
+    notes = []
+    mine = f"label={LABEL}={attempt}"
+    try:
+        end(attempt)
+    except RuntimeError as e:
+        notes.append(str(e))
+    for home in docker("volume", "ls", "--quiet", "--filter", mine).stdout.split():
+        labels = json.loads(must(docker("volume", "inspect", home)))[0]["Labels"]
+        name = labels.get(f"{LABEL}.agent", "")
+        provider = (PROVIDERS | (providers or {})).get(name)
+        if provider and provider.keep and not notes:
             # Sign-ins are renewed now and then, and the old one is then void.
-            keep = f"cp /state/{provider.login} /login/{provider.login}"
-            docker(
-                "run", "--rm", "--network=none", "--pull=never", "--entrypoint=/bin/sh",
-                f"--mount=type=volume,src={volume(name)},dst=/login",
-                f"--mount=type=volume,src={home},dst=/state,readonly", cell.image, "-c", keep,
-            )  # fmt: skip
-    left = []
-    for kind, options in (("container", ["--all"]), ("network", []), ("volume", [])):
-        found = docker(kind, "ls", *options, "--quiet", "--filter", mine).stdout.split()
+            mounts = [mounted(home, "/state"), mounted(volume(name), "/login", True)]
+            done = trusted(labels[f"{LABEL}.image"], provider.keep, *mounts)
+            said = done.stdout.strip()
+            if done.returncode != 0 or said not in ("unchanged", "renewed"):
+                notes.append(
+                    f"the sign-in that {name} left behind was not stored ({said or 'no answer'}); "
+                    f"if {name} is refused later, run `router-bench login {name}`"
+                )
+    for kind in ("network", "volume"):
+        found = docker(kind, "ls", "--quiet", "--filter", mine).stdout.split()
         if found:
             docker(kind, "rm", "--force", *found)
-        left += docker(kind, "ls", *options, "--quiet", "--filter", mine).stdout.split()
-    return left
+        if left := docker(kind, "ls", "--quiet", "--filter", mine).stdout.split():
+            notes.append(f"could not be removed: {kind} {' '.join(left)}")
+    return notes
+
+
+def sweep() -> dict[str, list[str]]:
+    """Closes attempts whose process has died, for example with the computer. Those that
+    still run are left alone."""
+    found: set[str] = set()
+    template = f'{{{{.Label "{LABEL}"}}}}'
+    for kind, options in (("container", ["--all"]), ("network", []), ("volume", [])):
+        labelled = ["--filter", f"label={LABEL}", "--format", template]
+        found |= set(must(docker(kind, "ls", *options, *labelled)).split())
+    closed = {}
+    for attempt in sorted(found):
+        with held(attempt) as free:
+            if free:
+                closed[attempt] = close(attempt)
+    return closed
 
 
 # How the router shows the command that `prepare` has put before each check.
@@ -321,6 +496,7 @@ class Relay:
         self.child: subprocess.Popen[str] | None = None
         self.greeting: dict[str, Any] = {}
         self.place = ""
+        self.names: list[str] = []
 
     def send(self, message: dict[str, Any]) -> None:
         with self.lock:
@@ -335,6 +511,7 @@ class Relay:
         mounts = [*mounts, *state(self.cell, name, provider)]
         env = {**door.env, **provider.env}
         line = confined(self.cell, name, provider.command, mounts, door.network, env=env)
+        self.names += [part.split("=", 1)[1] for part in line if part.startswith("--name=")]
         return subprocess.Popen(
             line, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr,
             encoding="utf-8", errors="replace",
@@ -399,7 +576,7 @@ class Relay:
             elif method == "agent/quota":
                 self.fail(message, -32601, "not known in isolation")
             elif self.child and self.child.stdin:
-                with self.lock, _ignoring():
+                with self.lock, suppress(OSError):
                     self.child.stdin.write(line)
                     self.child.stdin.flush()
 
@@ -417,15 +594,6 @@ class Relay:
 def wrapper(action: str, file: Path) -> list[str]:
     """What the router starts instead of a worker or a check."""
     return [sys.executable, "-I", "-m", "agent_router.isolation", action, str(file)]
-
-
-class _ignoring:
-    """A worker that has just ended no longer listens."""
-
-    def __enter__(self) -> None: ...
-
-    def __exit__(self, kind: type | None, *_: object) -> bool:
-        return kind is not None and issubclass(kind, OSError)
 
 
 class Finding(BaseModel):
@@ -641,11 +809,17 @@ def main() -> None:
     cell = Cell.model_validate_json(file.read_text("utf-8"))
     if args.action == "agent":
         relay = Relay(cell)
-        relay.serve()
-        if relay.child:
-            # Its input closes with this process; `close` ends what does not notice.
-            time.sleep(0.2)
-            relay.child.kill()
+        try:
+            relay.serve()
+        finally:
+            if relay.child:
+                with suppress(OSError):
+                    relay.child.stdin.close()
+                # A moment for writing down a renewed sign-in.
+                with suppress(subprocess.TimeoutExpired):
+                    relay.child.wait(2)
+            if relay.names:
+                docker("container", "rm", "--force", *relay.names)
         return
     line = check_command(cell, place, command)
     sys.exit(subprocess.run(line, stdin=subprocess.DEVNULL).returncode)

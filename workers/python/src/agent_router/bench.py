@@ -30,7 +30,7 @@ import uuid
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -479,7 +479,7 @@ def stage(
 ) -> Iterator[Stage]:  # fmt: skip
     """For real agents this also looks whether they may start, see `readiness`."""
     paid = variant.kind != "replay"
-    with scratch_directory() as temp:
+    with scratch_directory() as temp, ExitStack() as locks:
         repo, material = temp / "repo", Material(task, folder, sources)
         create_repository(material, repo)
         spec, cell, missing = None, None, ""
@@ -488,6 +488,17 @@ def stage(
         agents = participants(router, variant, temp)
         if isolated:
             try:
+                for left, notes in isolation.sweep().items():
+                    print(f"cleaned up after attempt {left}. {' '.join(notes)}", file=sys.stderr)
+                # Tells others that this attempt is alive.
+                locks.enter_context(isolation.held(attempt_id))
+                for name in agents:
+                    # A sign-in is renewed by whoever uses it, so only one may at a time.
+                    provider = isolation.PROVIDERS.get(name)
+                    if provider and provider.login:
+                        lock = isolation.held(f"login-{name}")
+                        if not locks.enter_context(lock):
+                            raise LookupError(f"another benchmark uses the sign-in of {name}")
                 if spec is None:
                     raise LookupError("the files of the task could not be read")
                 shutil.copytree(repo / ".git", temp / "baseline")
@@ -499,7 +510,7 @@ def stage(
                 (temp / "cell.json").write_text(cell.model_dump_json(), "utf-8")
             except FileNotFoundError:
                 missing = "Docker is not installed"
-            except (LookupError, OSError, subprocess.TimeoutExpired) as e:
+            except (LookupError, OSError, RuntimeError, subprocess.TimeoutExpired) as e:
                 missing = str(e.args[0] if e.args else e)
         file = temp / "cell.json" if isolated else None
         options, env = prepare(router, task, variant, temp, material, file, agents)
@@ -513,8 +524,9 @@ def stage(
                 raise RuntimeError(missing)
             yield Stage(temp, repo, material, options, env, spec, cell, gate)
         finally:
-            if cell and (left := isolation.close(cell)):
-                print(f"could not be removed: {' '.join(left)}", file=sys.stderr)
+            if cell:
+                for note in isolation.close(cell.attempt, cell.providers):
+                    print(f"attempt {cell.attempt}: {note}", file=sys.stderr)
 
 
 def last_line(output: str) -> dict:
@@ -670,6 +682,16 @@ def attempt(
             result.quota_unobserved = sorted({s.agent for s in result.usage} - seen)
         if result.state == "timed out":
             return result
+        if cell:
+            # Whatever an agent has started ends here, before anything is looked at.
+            try:
+                isolation.end(cell.attempt)
+                problem = isolation.leaked(cell)
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+                problem = f"the end of the agents could not be ensured: {e}"
+            if problem:
+                result.state, result.note = "sign-in at risk", problem
+                return result
         if "state" not in run:
             result.state, result.note = "not started", plain(done.stderr)[-300:]
             return result
@@ -949,6 +971,43 @@ def report(files: list[Path], together: bool = False) -> str:
     return "\n\n".join(parts)
 
 
+def account(action: str, agent: str) -> int:
+    """Signs an agent in or out, for isolated runs only."""
+    provider = isolation.PROVIDERS[agent]
+    with isolation.held(f"login-{agent}") as free:
+        if not free:
+            raise RuntimeError(f"a benchmark uses the sign-in of {agent}; wait until it has ended")
+        volume = isolation.volume(agent)
+        exists = isolation.docker("volume", "inspect", volume).returncode == 0
+        if action == "logout" and not exists:
+            print(f"{agent} is not signed in there")
+            return 0
+        if action == "logout":
+            try:
+                line = image.account_command(agent, image.any_image(), provider.sign_out)
+                subprocess.run(line)
+            except LookupError:
+                print(f"{agent} cannot sign out by itself without an image")
+            isolation.must(isolation.docker("volume", "rm", volume))
+            print(
+                "Removed here. Whether the session has ended shows in the settings of your account."
+            )
+            return 0
+        line = image.account_command(agent, image.any_image(), provider.sign_in)
+        code = subprocess.run(line).returncode
+        if code != 0 and not exists:
+            isolation.docker("volume", "rm", volume)
+        return code
+
+
+def clean() -> int:
+    closed = isolation.sweep()
+    for attempt_id, notes in closed.items():
+        print(f"{attempt_id}: {'; '.join(notes) or 'removed'}")
+    print(f"{len(closed)} attempts had been cut short; those that run were left alone")
+    return 1 if any(closed.values()) else 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="router-bench", description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -977,10 +1036,14 @@ def main() -> None:
         "variants", nargs="+", type=Variant.parse, metavar="profile:X|agent:X|direct:X"
     )
     ready.add_argument("--router", default="router", help="path of the router program")
-    images = commands.add_parser("image", help="build what agents run in; downloads about 1 GB")
+    images = commands.add_parser("image", help="build what agents run in; downloads about 0.4 GB")
     images.add_argument("suite", type=Path, help="directory containing suite.toml")
+    images.add_argument("--plan", action="store_true", help="only say what would be built")
     login = commands.add_parser("login", help="sign an agent in for isolated runs only")
     login.add_argument("agent", choices=sorted(isolation.PROVIDERS))
+    logout = commands.add_parser("logout", help="remove the sign-in for isolated runs")
+    logout.add_argument("agent", choices=sorted(isolation.PROVIDERS))
+    commands.add_parser("clean", help="remove what attempts have left that were cut short")
     checked = commands.add_parser("check", help="test the tasks of a suite; this is free")
     checked.add_argument("suite", type=Path, help="directory containing suite.toml")
     checked.add_argument("--jobs", type=int, default=2, help="tasks to check at once")
@@ -998,11 +1061,13 @@ def main() -> None:
         except (OSError, ValueError) as e:
             parser.error(str(e))
         return
-    if args.action == "login":
-        shown = isolation.docker("image", "ls", "--quiet", "--filter", f"label={image.RECIPE}")
-        if not (found := shown.stdout.split()):
-            parser.error("there is no image yet; run `router-bench image` first")
-        sys.exit(subprocess.run(image.login_command(args.agent, found[0])).returncode)
+    if args.action in ("login", "logout", "clean"):
+        try:
+            sys.exit(clean() if args.action == "clean" else account(args.action, args.agent))
+        except FileNotFoundError:
+            parser.error("Docker is not installed")
+        except (LookupError, RuntimeError) as e:
+            parser.error(str(e))
     try:
         suite = Suite.read(args.suite)
     except (OSError, tomllib.TOMLDecodeError, ValidationError) as e:
@@ -1028,9 +1093,24 @@ def main() -> None:
         built = {}
         for task in suite.tasks:
             spec = specification.specify(task, folder, sources)
-            if image.name(spec) not in built:
-                built[image.name(spec)] = image.build(spec, Material(task, folder, sources))
-                print(image.name(spec))
+            built.setdefault(image.name(spec), []).append((task, spec))
+        for name, users in built.items():
+            print(f"{name} for {', '.join(task.name for task, _ in users)}", flush=True)
+            task, spec = users[0]
+            try:
+                print(f"  exists already: {image.find(spec)[:19]}")
+                continue
+            except FileNotFoundError:
+                parser.error("Docker is not installed")
+            except LookupError as e:
+                print(f"  {e}", flush=True)
+            if not args.plan:
+                try:
+                    image.build(spec, Material(task, folder, sources))
+                except RuntimeError as e:
+                    parser.error(str(e))
+        enough, said = image.room(first=True)
+        print(f"{said} for a first image{'' if enough else ': NOT ENOUGH'}")
         return
     router = shutil.which(args.router)
     if router is None:
@@ -1048,7 +1128,10 @@ def main() -> None:
                     good = good and s.gate.ready
                     print(f"{variant} {task.name}: {'ready' if s.gate.ready else 'refused'}")
                     for c in s.gate.checks:
-                        print(f"  {c.status:10} {c.name}: {c.detail}")
+                        print(f"  {c.status:10} {c.how:7} {c.name}: {c.detail}")
+        print("\nNo model took part. Only a session, which uses your allowance, can show:")
+        for unknown in readiness.ONLY_A_SESSION_SHOWS:
+            print(f"  - {unknown}")
         sys.exit(0 if good else 1)
 
     fingerprint = ""

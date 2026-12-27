@@ -101,7 +101,8 @@ what does not hold, and each record keeps the answers in `readiness`:
 
 - the version and the specification of the task are the frozen ones;
 - the workspace holds the files of the base commit, one commit, and nothing else;
-- the agent is supported, its image fits this repository and the task, it is signed in;
+- the agent is supported, its image fits this repository and the task, it is signed in with a
+  subscription, and connections to its provider can be opened;
 - the router's effective configuration starts nothing on your computer;
 - a process in the very same container cannot reach canary files, your clone, the hidden tests,
   your home directory, links that lead out, later commits or other hosts;
@@ -111,17 +112,21 @@ what does not hold, and each record keeps the answers in `readiness`:
 To prepare it, with Docker running (Docker Desktop with WSL on Windows):
 
 ```sh
-uv run router-bench image suites/history --sources ~/projects   # downloads about 1 GB
-uv run router-bench login codex                                 # once; opens Codex' own sign-in
+uv run router-bench image suites/engineering --plan   # is there enough space?
+uv run router-bench image suites/engineering          # downloads about 0.4 GB
+uv run router-bench login codex                       # once; Codex' own sign-in
+uv run router-bench ready suites/engineering direct:codex
 ```
 
 The sign-in is Codex' own, in a Docker volume. The one on your computer is neither read nor
-copied.
+copied. [Isolation](../../docs/isolation.md) says how it is handled, what the commands do, how much
+space they need, and what to expect on Windows. No model takes part in `ready`, so whether the
+provider accepts the sign-in shows only in the first run.
 
 | Agent | Secure runs |
 |---|---|
 | Codex | supported once the image is built, the sign-in is done and `ready` passes |
-| Claude | not supported, and refused: its program is not in the image, and its sign-in has not been tried there |
+| Claude | not supported, and refused; [what is missing](../../docs/isolation.md#claude-in-a-container) |
 | all others, and profiles that use them | refused |
 
 What remains:
@@ -129,6 +134,7 @@ What remains:
 - A container shares its kernel with others (on Windows and macOS, inside of a virtual machine).
   It is not made for code that attacks the kernel.
 - An agent's commands can read the sign-in in its volume, but can send it to its provider only.
+  If it appears in the files of an attempt, nothing of them is kept.
 - A model may remember a public project. No container helps against that.
 - `check` and `replay` run the project's own code from your clone on your computer; add
   `--isolated` to a replay to try the containers.

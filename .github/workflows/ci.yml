@@ -99,6 +99,20 @@ jobs:
       - run: docker pull --quiet redis:7-alpine
       - run: pip install uv && uv sync --locked
         working-directory: workers/python
+      - name: build the image, and see what it takes
+        working-directory: workers/python
+        shell: bash
+        run: |
+          used() { df --output=used -m / | tail -1; }
+          before=$(used); echo "$before" > peak
+          (while sleep 1; do now=$(used); [ "$now" -gt "$(cat peak)" ] && echo "$now" > peak; done) & watch=$!
+          uv run router-bench image suites/basics
+          kill $watch
+          image=$(docker image ls --quiet --filter label=router-bench.recipe | head -1)
+          unpacked=$(docker image inspect --format '{{.Size}}' "$image")
+          packed=$(docker save "$image" | gzip -1 | wc -c)
+          echo "::notice::image: $((unpacked / 1000000)) MB unpacked, about $((packed / 1000000)) MB packed;" \
+            "disk use grew by at most $(($(cat peak) - before)) MiB, in the end $(($(used) - before)) MiB"
       - name: attack the boundary
         working-directory: workers/python
         shell: bash
@@ -106,4 +120,4 @@ jobs:
           set -o pipefail
           uv run pytest tests/test_isolation.py -v -rs --durations=5 2>&1 |
             tee test.txt || { grep -E '^E  |^FAILED|^ERROR' test.txt | cut -c1-600 | head -27 | paste -sd'~' - | sed 's/~/%0A/g; s/^/::error::/'; exit 1; }
-          grep -E '(real_codex|whole_attempt).* (PASSED|SKIPPED)|^=+ .*passed' test.txt | sed 's/^/::notice::/'
+          grep -E '(real_codex|whole_attempt|is_kept_if).* (PASSED|SKIPPED)|^=+ .*passed' test.txt | sed 's/^/::notice::/'

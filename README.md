@@ -92,6 +92,7 @@ to install and sign in to. Tested with a stand-in, not yet with the real one.
 - [Configuration](docs/configuration.md)
 - [Agents: what is supported, and what has been tested](docs/agents.md)
 - [Security: what is protected and what is not](docs/security.md)
+- [Isolation: worktrees, containers, and what each protects](docs/isolation.md)
 - [Architecture and development](docs/architecture.md)
 - [Benchmarks: is a workflow better than one strong agent?](workers/python/README.md#benchmarks)
 - [Worker protocol](protocol/worker-v1.md) and [Python workers](workers/python/README.md)
