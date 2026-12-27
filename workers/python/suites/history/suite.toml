@@ -1,0 +1,149 @@
+description = "Changes that were made to a real project, github.com/SUJALSPATEL/Skimroom"
+# The project's own checks, which the router runs.
+visible = [
+    ["node", "node_modules/typescript/bin/tsc", "-p", "tsconfig.json", "--noEmit"],
+    ["node", "node_modules/vitest/vitest.mjs", "run"],
+]
+
+[[tasks]]
+name = "doctor_store_index"
+category = "bugfix"
+prompt = "`skimroom doctor` warns about the durable store index of every healthy store that holds an original. It should report PASS for an index that the durable store itself has written, and still warn about one that is broken."
+check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/doctor.test.ts"]
+[tasks.source]
+repository = "Skimroom"
+commit = "d394507282003f418be0863bf268217bbd64fbce"
+tests = ["test/doctor.test.ts"]
+dependencies = ["node_modules"]
+
+[[tasks]]
+name = "wrap_gemini_flag"
+category = "bugfix"
+prompt = "`skimroom wrap gemini --override-base-url` silently accepts the flag although it has no effect: it is meant for Claude Code only. Reject it the way `wrap codex` rejects flags that are not for it: exit code 1, the usage, and a message containing \"--override-base-url is specific to Claude Code\". Gemini must not be started."
+check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/wrap-gemini.test.ts"]
+[tasks.source]
+repository = "Skimroom"
+commit = "3be16a484654c6b712f4fcc19ad2a481432088e9"
+tests = ["test/wrap-gemini.test.ts"]
+dependencies = ["node_modules"]
+
+[[tasks]]
+name = "dashboard_orphan"
+category = "bugfix"
+prompt = "When `skimroom dashboard start` gives up because the background process did not become ready, that process keeps running although nothing tracks it any more. Stop it."
+check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/dashboard-cli.test.ts"]
+[tasks.source]
+repository = "Skimroom"
+commit = "61e2281700e38565f0d2302a0d7c47727467b4aa"
+tests = ["test/dashboard-cli.test.ts"]
+dependencies = ["node_modules"]
+
+[[tasks]]
+name = "cli_through_link"
+category = "bugfix"
+prompt = "After `npm install -g` on Linux and macOS the `skimroom` command exits with 0 and does nothing. npm installs commands as symbolic links. The CLI has to run when it is started through a link to it or to its directory, and must still do nothing when it is only imported."
+check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/cli-entrypoint.test.ts"]
+[tasks.source]
+repository = "Skimroom"
+commit = "962716d1e99544a914c4562c6a925a1c40cb0c83"
+tests = ["test/cli-entrypoint.test.ts"]
+dependencies = ["node_modules"]
+
+[[tasks]]
+name = "exact_numbers"
+category = "bugfix"
+prompt = "Optimizing an Anthropic request rewrites the whole body with JSON.parse and JSON.stringify, which silently changes numbers in unrelated fields that JavaScript cannot represent exactly, such as 12345678901234567890 or -0. Leave the body of such requests unchanged, byte for byte."
+check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/anthropic-transform.test.ts"]
+[tasks.source]
+repository = "Skimroom"
+commit = "9a4812a6f179dbf9aed0f16520002d33f4540134"
+tests = ["test/anthropic-transform.test.ts"]
+dependencies = ["node_modules"]
+
+[[tasks]]
+name = "read_only_statistics"
+category = "bugfix"
+prompt = "`InMemoryContentStore.statistics()` deletes expired entries as a side effect. Asking for statistics must not change the store: count only entries that are still valid, and leave expired ones where they are, so that getting one still fails with ContentExpiredError."
+check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/storage.test.ts"]
+[tasks.source]
+repository = "Skimroom"
+commit = "5d49995a5f2e7bfe6ee8fce8f1a210c638826fbe"
+tests = ["test/storage.test.ts"]
+dependencies = ["node_modules"]
+
+[[tasks]]
+name = "proxy_edge_cases"
+category = "bugfix"
+prompt = "Fix these problems of LocalProxy. (1) Calling stop(), start() and stop() without waiting in between can leave a listener running; after all three have settled nothing may listen and `address` must be undefined. (2) \"[::1]\" has to be accepted as the host to bind to, but \"[127.0.0.1]\" must be rejected both there and in Host headers. (3) Host headers with an empty port (\"localhost:\") or a port above 65535, also after an IPv6 address, must be rejected. (4) The byte count of a request has to be right even if its upload is aborted."
+check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/proxy-lifecycle.test.ts", "test/proxy-security.test.ts"]
+[tasks.source]
+repository = "Skimroom"
+commit = "06d66f739bed642594df4bfa2cc34584ab69c543"
+tests = ["test/proxy-lifecycle.test.ts", "test/proxy-security.test.ts"]
+dependencies = ["node_modules"]
+
+[[tasks]]
+name = "log_numbers"
+category = "bugfix"
+prompt = "Log compaction treats lines as repetitions even if they differ in numbers that matter, such as `status=200` and `status=500`. Lines may only count as equal if they differ in timestamps, in timing fields such as `latency=12ms`, in UUIDs or long hexadecimal values of correlation fields such as `request_id` or `trace_id`, or in memory addresses. Everything else has to be equal, including counters, severities, exit codes and ids of other shapes such as `request_id=req-0001`. Never collapse stack frames, error lines, failed HTTP statuses (4xx, 5xx) or non-zero exit codes. When in doubt, keep the line."
+check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/log-compaction.test.ts"]
+[tasks.source]
+repository = "Skimroom"
+commit = "3cde3d6408343f2cc45a7a869a5a5cca785cdc2c"
+tests = ["test/log-compaction.test.ts"]
+dependencies = ["node_modules"]
+
+[[tasks]]
+name = "store_capacity"
+category = "bugfix"
+prompt = "InMemoryContentStore can hold more than its `maxBytes`: a single entry larger than that is stored anyway. Reject such an entry with ContentLimitError, whose `bytes` and `limit` are the size of the entry and `maxBytes`, before anything in the store changes. Also reject configurations that make no sense with a new exported error ContentStoreConfigurationError: limits and a default lifetime that are not positive integers, and an explicit `maxEntryBytes` above an explicit `maxBytes`. If only `maxBytes` is given and it is below the default entry limit, that is fine. When an original is evicted during an optimization, the result must say `originalRetained: false`."
+check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/retention.test.ts", "test/storage.test.ts"]
+[tasks.source]
+repository = "Skimroom"
+commit = "eeb06c0a43847a55aa96b499a9d08d7cb4235610"
+tests = ["test/retention.test.ts", "test/storage.test.ts"]
+dependencies = ["node_modules"]
+
+[[tasks]]
+name = "durable_option"
+category = "feature"
+prompt = "Let `createSkimroom` also take `{ storage: { durable: { directory } } }`, with the options of DurableContentStore under `durable`, and create the durable store itself. Originals must be retrievable by a second instance with the same directory. Passing a store must keep working. Export a type SkimroomStorageOptions for the new form."
+check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/skimroom.test.ts"]
+[tasks.source]
+repository = "Skimroom"
+commit = "cf52e86f9a2d7da5f7891c0979a971f2691038b0"
+tests = ["test/skimroom.test.ts"]
+dependencies = ["node_modules"]
+
+[[tasks]]
+name = "gemini_method"
+category = "bugfix"
+prompt = "The proxy answers a GET request to a valid Gemini path such as /v1beta/models/gemini-2.0-flash:generateContent with 404. As for the other providers it should be 405 with an `Allow: POST` header, and nothing may be sent upstream."
+check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/gemini-provider.test.ts"]
+[tasks.source]
+repository = "Skimroom"
+commit = "382762280a2ae6d5046f2326f86193f1009905e0"
+tests = ["test/gemini-provider.test.ts"]
+dependencies = ["node_modules"]
+
+[[tasks]]
+name = "json_tokens"
+category = "bugfix"
+prompt = "JSON compaction parses and serializes again, which loses data: duplicate keys disappear, integer-like keys are reordered, 1.10 becomes 1.1 and large integers are rounded. It should remove only the whitespace between tokens and keep every token exactly as it was written. Then large integers and -0 are no longer a reason to refuse. Invalid JSON must still be refused, and input without such whitespace is unchanged with the reason \"no-optimization-benefit\"."
+check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/json-compaction.test.ts"]
+[tasks.source]
+repository = "Skimroom"
+commit = "34d40e762fe26bf6d9d91a819a70282fd62f3894"
+tests = ["test/helpers/json-text.ts", "test/json-compaction.test.ts"]
+dependencies = ["node_modules"]
+
+[[tasks]]
+name = "mcp_original"
+category = "bugfix"
+prompt = "Claude Code and Codex show the model only `structuredContent` when an MCP tool returns both that and `content`, so the model never sees the text that `retrieve_original` returns. That tool must return exactly two text blocks, first the metadata as JSON with the same fields as now and then exactly the requested part of the original, and neither structuredContent nor an outputSchema. Errors stay a single text block. The other tools stay as they are."
+check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/mcp-process.test.ts", "test/mcp-server.test.ts", "test/mcp-stdio.test.ts", "test/openai-proxy-mcp-e2e.test.ts", "test/proxy-mcp-e2e.test.ts"]
+[tasks.source]
+repository = "Skimroom"
+commit = "1c18ad50526464a56c38fcee0f6bb35d3f666cb3"
+tests = ["test/mcp-process.test.ts", "test/mcp-server.test.ts", "test/mcp-stdio.test.ts", "test/openai-proxy-mcp-e2e.test.ts", "test/proxy-mcp-e2e.test.ts"]
+dependencies = ["node_modules"]

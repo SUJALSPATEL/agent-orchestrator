@@ -1,5 +1,4 @@
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -14,29 +13,75 @@ SUITES = Path(__file__).parent.parent / "suites"
 SUITE = SUITES / "basics"
 
 
-@pytest.mark.parametrize("folder", sorted(SUITES.iterdir()), ids=lambda f: f.name)
-def test_every_task_can_be_solved_but_is_not_solved_yet(folder, tmp_path):
-    suite = bench.Suite.model_validate(tomllib.loads((folder / "suite.toml").read_text("utf-8")))
-    for task in suite.tasks:
-        target = tmp_path / task.name
-        shutil.copytree(folder / task.name / "repo", target)
-        shutil.copytree(folder / task.name / "grading", target, dirs_exist_ok=True)
-        check = bench.with_python(task.check)
-        # Files of the same size and second would be taken for the compiled ones.
-        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-        assert subprocess.run(check, cwd=target, env=env, capture_output=True).returncode != 0
-        shutil.copytree(folder / task.name / "solution", target, dirs_exist_ok=True)
-        done = subprocess.run(check, cwd=target, env=env, capture_output=True, text=True)
-        assert done.returncode == 0, done.stderr
+def suites():
+    for folder in sorted(SUITES.iterdir()):
+        for task in bench.Suite.read(folder).tasks:
+            if task.source is None:
+                yield pytest.param(folder, task, id=f"{folder.name}-{task.name}")
+
+
+@pytest.mark.parametrize(("folder", "task"), list(suites()))
+def test_every_task_can_be_solved_but_is_not_solved_yet(folder, task):
+    assert bench.examine(task, folder, None) == ""
+
+
+def test_a_commit_becomes_a_task_that_does_not_reveal_it(tmp_path):
+    clone = tmp_path / "clones" / "project"
+    shutil.copytree(SUITE / "off_by_one" / "repo", clone)
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@localhost"]
+
+    def commit(message):
+        for args in (["add", "."], ["commit", "-qm", message]):
+            subprocess.run([*git, *args], cwd=clone, check=True)
+
+    subprocess.run([*git, "init", "-q"], cwd=clone, check=True)
+    (clone / ".gitignore").write_text("installed/\n")
+    commit("Before")
+    for part in ("solution", "grading"):
+        shutil.copytree(SUITE / "off_by_one" / part, clone, dirs_exist_ok=True)
+    commit("The solution")
+    (clone / "installed").mkdir()
+    (clone / "installed" / "package").write_text("x")
+    head = subprocess.run(
+        [*git, "rev-parse", "HEAD"], cwd=clone, check=True, capture_output=True, text=True
+    )
+    source = bench.Source(
+        repository="project", commit=head.stdout.strip(), tests=["test_grading.py"],
+        dependencies=["installed"],
+    )  # fmt: skip
+    task = bench.Task(
+        name="t", prompt="p", source=source, check=["{python}", "-m", "unittest", "test_grading"]
+    )
+    assert bench.examine(task, tmp_path, tmp_path / "clones") == ""
+    material = bench.Material(task, tmp_path, tmp_path / "clones")
+    repo = tmp_path / "repo"
+    bench.create_repository(material, repo)
+    assert not (repo / "test_grading.py").exists()
+    log = subprocess.run([*git, "log", "--all", "--format=%s"], cwd=repo, capture_output=True)
+    assert log.stdout.split() == [b"Start"]
+    material.solve(tmp_path / "solved")
+    assert (tmp_path / "solved" / "pages.py").read_bytes() == (clone / "pages.py").read_bytes()
+    material.grade(repo)
+    assert (repo / "installed" / "package").is_file()
+    with pytest.raises(RuntimeError, match="--sources"):
+        bench.Material(task, tmp_path, None)
 
 
 @pytest.mark.parametrize(("divisor", "passed"), [("-(-items // page_size)", True), ("1", False)])
 def test_an_attempt_is_graded_by_hidden_checks(monkeypatch, divisor, passed):
-    real = bench.command
+    real, used = bench.command, []
 
     def fake(args, cwd, env=None, timeout=120):
         if args[0] != "router":
             return real(args, cwd, env, timeout)
+        if "quota" in args:
+            used.append(len(used) * 2.5)
+            window = {"account": "x", "window": "week", "used_percent": used[-1],
+                      "resets_at": "2027-01-01T00:00:00Z"}  # fmt: skip
+            return subprocess.CompletedProcess(args, 0, json.dumps({"windows": [window]}), "")
+        if "inspect" in args:
+            step = {"role": "debugger", "agent": "x", "agent_version": "1", "model": "m"}
+            return subprocess.CompletedProcess(args, 0, json.dumps({"steps": [step]}), "")
         if "stats" in args:
             row = {"reported_usd": 0.5, "estimated_usd": 0, "unpriced_steps": 1,
                    "steps": 2, "input_tokens": 10, "output_tokens": 1}  # fmt: skip
@@ -44,9 +89,11 @@ def test_an_attempt_is_graded_by_hidden_checks(monkeypatch, divisor, passed):
         if "approve" not in args:
             waiting = {"state": "awaiting_plan_approval", "id": "r1"}
             return subprocess.CompletedProcess(args, 0, json.dumps(waiting), "")
+        if "--json" not in args:
+            return subprocess.CompletedProcess(args, 0, "", "")
         assert not (cwd / "test_grading.py").exists()
         (cwd / "pages.py").write_text(f"def page_count(items, page_size): return {divisor}\n")
-        run = {"state": "awaiting_final_approval", "workspace": {"worktree": str(cwd)},
+        run = {"state": "awaiting_final_approval", "id": "r1", "workspace": {"worktree": str(cwd)},
                "verification": {"status": "passed"}}  # fmt: skip
         return subprocess.CompletedProcess(args, 0, '{"type":"note"}\n' + json.dumps(run), "")
 
@@ -58,6 +105,15 @@ def test_an_attempt_is_graded_by_hidden_checks(monkeypatch, divisor, passed):
     assert (result.passed, result.reported_usd, result.unpriced_steps) == (passed, 0.5, 1)
     assert f"| agent:x | {int(passed)}/1 |" in bench.summary([result])
     assert result.misjudged != passed and result.sessions == 2
+    assert result.integrated and result.repairs == 1 and result.models == ["x 1 m"]
+    assert result.quota == {"x week": 2.5}
+    assert "2.5% of x week" in bench.summary([result])
+
+
+def test_a_window_that_started_anew_says_nothing():
+    before = {"a week": (90.0, "2027-01-01T00:00"), "b week": (10.0, "2027-01-01T00:00")}
+    after = {"a week": (3.0, "2027-01-08T00:00"), "b week": (12.0, "2027-01-01T00:00:01")}
+    assert bench.used(before, after) == {"b week": 2.0}
 
 
 def result(variant, passed, usd=1.0, unpriced=0):
@@ -107,7 +163,9 @@ def test_a_variant_gets_its_own_configuration(tmp_path, monkeypatch):
 
     monkeypatch.setattr(bench, "command", router)
     task = bench.Task(name="t", prompt="p", check=["c"], visible=[["{python}", "-m", "unittest"]])
-    options, env = bench.prepare("router", task, bench.Variant.parse("direct:a"), tmp_path)
+    material = bench.Material(task, tmp_path, None)
+    variant = bench.Variant.parse("direct:a")
+    options, env = bench.prepare("router", task, variant, tmp_path, material)
     assert options == ["--profile", "bench-direct", "--agent", "a"]
     used = tomllib.loads((Path(env["ROUTER_CONFIG_DIR"]) / "config.toml").read_text("utf-8"))
     assert used["verify"]["commands"] == [[sys.executable, "-m", "unittest"]]
