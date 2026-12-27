@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
-import { cost, needsAcceptance, parseDiff, percent, phases, status, timeline } from "./logic";
-import type { RunEvent, Verification } from "./types";
+import { cost, limits, parseDiff, percent, phases, status, timeline } from "./logic";
+import type { Quota, RunEvent } from "./types";
 
 const event = (id: number, rest: object) => ({ id, run_id: "r", at: "", ...rest }) as RunEvent;
 
@@ -16,15 +16,20 @@ test("an interrupted run does not look like it is progressing", () => {
   expect(status({ state: "awaiting_final_approval", interrupted: false }).tone).toBe("wait");
 });
 
-test("open concerns have to be accepted before integrating", () => {
-  const v = (status: Verification["status"], blocking = false) => ({
-    status, summary: "", new_failures: [], remaining_failures: [], fixed: [], flaky: [],
-    concerns: [{ kind: "test_changed", path: "a", message: "", blocking }],
-  }) satisfies Verification;
-  const run = (verification: Verification | null, combined: Verification | null = null) =>
-    needsAcceptance({ verification, combined: combined && { target_commit: "t", commit: "c", verification: combined } });
-  expect([run(null), run(v("passed")), run(v("pre_existing_failures"))]).toEqual([false, false, false]);
-  expect([run(v("passed", true)), run(v("compromised")), run(v("passed"), v("flaky"))]).toEqual([true, true, true]);
+test("only limits that still apply are shown, the fullest first", () => {
+  const window = (name: string, used_percent: number | null, more: Partial<Quota> = {}): Quota => ({
+    account: "claude", window: name, used_percent, limited: false, resets_at: "2027-01-02T00:00:00Z",
+    observed_at: "2027-01-01T00:00:00Z", source: "s", ...more,
+  });
+  const shown = limits([
+    window("five_hour", 12.4),
+    window("seven_day", 85),
+    window("opus", null, { limited: true }),
+    window("old", 99, { resets_at: "2026-12-31T00:00:00Z" }),
+  ], Date.parse("2027-01-01T01:00:00Z"));
+  expect(shown.map((l) => [l.name, l.text, l.tone])).toEqual([
+    ["claude, opus", "used up", "bad"], ["claude, seven day", "85% used", "wait"], ["claude, five hour", "12% used", "good"],
+  ]);
 });
 
 test("the timeline joins streamed text per step and hides routine approvals", () => {

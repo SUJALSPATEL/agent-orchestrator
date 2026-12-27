@@ -1,5 +1,5 @@
 /** Presentation logic without React, so that it can be tested directly. */
-import type { Cost, Run, RunEvent, RunState, Stage, Verification, VerificationStatus } from "./types";
+import type { Cost, Quota, Run, RunEvent, RunState, Stage, VerificationStatus } from "./types";
 
 export type Tone = "good" | "bad" | "wait" | "live" | "quiet";
 
@@ -31,11 +31,20 @@ export function statusTone(value: VerificationStatus): Tone {
   return value === "failed" || value === "regression" || value === "compromised" ? "bad" : "wait";
 }
 
-/** Mirrors `Verification::needs_acknowledgement`; the server has the last word. */
-export function needsAcceptance(run: Pick<Run, "verification" | "combined">): boolean {
-  const open = (v: Verification | null | undefined) => !!v
-    && (["failed", "regression", "flaky", "inconclusive", "compromised"].includes(v.status) || v.concerns.some((c) => c.blocking));
-  return open(run.verification) || open(run.combined?.verification);
+/** Windows of subscriptions that still say something, fullest first. */
+export function limits(quota: Quota[], now = Date.now()): { name: string; used: number | null; text: string; tone: Tone }[] {
+  const current = quota.filter((q) => (q.resets_at ? Date.parse(q.resets_at) > now : now - Date.parse(q.observed_at) < 15 * 60_000));
+  return current
+    .map((q) => {
+      const used = q.limited ? 100 : q.used_percent;
+      return {
+        name: `${q.account}, ${q.window.replaceAll("_", " ")}`,
+        used,
+        text: q.limited ? "used up" : used === null ? "available" : `${Math.round(used)}% used`,
+        tone: (q.limited ? "bad" : (used ?? 0) >= 80 ? "wait" : "good") satisfies Tone as Tone,
+      };
+    })
+    .sort((a, b) => (b.used ?? 0) - (a.used ?? 0));
 }
 
 export const stageLabel: Record<Stage, string> = {

@@ -144,6 +144,8 @@ async fn a_run_can_be_started_followed_decided_and_integrated() {
     let diff = world.call("GET", &format!("/runs/{id}/diff"), None).await.1;
     assert!(diff["diff"].as_str().unwrap().contains("+two") && diff["files"][0]["path"] == "a.txt");
 
+    assert_eq!(ready["concerns"], json!(null));
+
     let empty = json!({"choice": "request_changes", "comment": " "});
     assert_eq!(
         world
@@ -174,6 +176,12 @@ async fn a_run_can_be_started_followed_decided_and_integrated() {
             .0,
         422
     );
+
+    let resume = format!("/runs/{id}/resume");
+    let typo = world.call("POST", &resume, Some(json!({"max_cost": 1})));
+    assert_eq!(typo.await.0, 400);
+    let over = world.call("POST", &resume, None).await;
+    assert_eq!(over.0, 422, "without a body: {}", over.1);
 
     let events = world
         .call("GET", &format!("/runs/{id}/events"), None)

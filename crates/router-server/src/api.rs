@@ -181,6 +181,8 @@ pub(crate) async fn get_run(
         "steps": store.steps(id).await?,
         "tests": store.tests(id).await?,
         "decisions": store.decisions(id).await?,
+        // What a person has to accept explicitly to approve the change.
+        "concerns": view.run.open_concerns(),
     })))
 }
 
@@ -268,13 +270,22 @@ pub(crate) async fn decide(
     Ok(Json(s.drive(engine, execution)))
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ResumeBody {
+    /// New limit for the cost of the whole run.
+    max_cost_usd: Option<f64>,
+}
+
 pub(crate) async fn resume(
     State(s): State<AppState>,
     Path(id): Path<String>,
+    body: Result<Option<Json<ResumeBody>>, JsonRejection>,
 ) -> Result<Json<RunRecord>> {
+    let limit = body?.unwrap_or_default().0.max_cost_usd;
     let run = s.find(&id).await?.run;
     let engine = s.app.engine_for(&run).await?;
-    let execution = engine.resume(run.id).await?;
+    let execution = engine.resume_with(run.id, limit).await?;
     Ok(Json(s.drive(engine, execution)))
 }
 

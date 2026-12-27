@@ -1,6 +1,6 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { api, useEvents, useResource } from "../api";
-import { cost, dollars, duration, isActive, isFinished, isStopped, needsAcceptance, parseDiff, phases, stageLabel, status, statusTone, timeline, type DiffFile, type Entry } from "../logic";
+import { cost, dollars, duration, isActive, isFinished, isStopped, parseDiff, phases, stageLabel, status, statusTone, timeline, type DiffFile, type Entry } from "../logic";
 import type { Assessment, Choice, Diff, Plan, Review, RunDetail, RunEvent, Step, TestResult, Verification } from "../types";
 import { Action, Badge, Empty, Panel, Problem, RunStatus } from "../ui";
 
@@ -72,7 +72,7 @@ function ReviewView({ review }: { review: Review }) {
     <div className="prose">
       <p>
         <Badge tone={tone}>{review.verdict.replace("_", " ")}</Badge>{" "}
-        {review.reviewer && `by ${review.reviewer}`}{!review.independent && " - this agent also worked on the change"}
+        {review.reviewer && `by ${review.reviewer}`}{review.reviewer && !review.independent && " - this agent also worked on the change"}
       </p>
       <p>{review.summary}</p>
       {review.findings.length > 0 && (
@@ -141,7 +141,7 @@ function Steps({ steps }: { steps: Step[] }) {
       <thead><tr><th>Role</th><th>Agent</th><th>Result</th><th>Time</th><th>Tokens in / out</th><th>Tools</th><th>Cost</th></tr></thead>
       <tbody>{steps.map((s) => (
         <tr key={s.id}>
-          <th scope="row">{s.role}</th><td>{s.agent}{s.model && <small>{s.model}</small>}</td><td title={s.error ?? s.good_reason ?? undefined}>{s.status.replace("_", " ")}{s.good !== null && <small>{s.good ? "held up" : "did not hold up"}</small>}</td>
+          <th scope="row">{s.role}</th><td>{s.agent}{(s.model || s.agent_version) && <small>{[s.model, s.agent_version].filter(Boolean).join(", ")}</small>}</td><td title={s.error ?? s.good_reason ?? undefined}>{s.status.replace("_", " ")}{s.good !== null && <small>{s.good ? "held up" : "did not hold up"}</small>}</td>
           <td>{duration(s.duration_ms)}</td><td>{s.usage.input_tokens?.toLocaleString() ?? "-"} / {s.usage.output_tokens?.toLocaleString() ?? "-"}</td>
           <td>{s.tool_calls}</td><td>{cost(s.cost)}</td>
         </tr>
@@ -154,25 +154,33 @@ function Decision({ detail, reload }: { detail: RunDetail; reload: () => void })
   const { run } = detail;
   const [comment, setComment] = useState("");
   const [accepted, setAccepted] = useState(false);
-  const post = (path: string, body?: Choice) => async () => {
+  const [limit, setLimit] = useState("");
+  const post = (path: string, body?: Choice | { max_cost_usd: number }) => async () => {
     await api(`/runs/${run.id}/${path}`, "POST", body);
     setComment("");
     reload();
   };
   const planning = run.state === "awaiting_plan_approval";
   if (planning || run.state === "awaiting_final_approval") {
-    const doubtful = !planning && needsAcceptance(run);
+    const doubtful = !planning && detail.concerns !== null;
+    const sessions = detail.steps.length;
+    const risk = run.change_risk;
     return (
       <Panel title={planning ? "Approve this plan?" : "Integrate this change?"}>
         {!planning && (
           <p>{run.verified === true ? "All checks passed." : run.verification ? `Checks: ${run.verification.summary}.` : "Unverified: no checks were run."}{" "}
             Approving merges <code>{run.workspace?.branch}</code> into <code>{run.workspace?.target_branch ?? "a detached HEAD"}</code>.</p>
         )}
+        {!planning && (
+          <p className="meta">{sessions} agent session{sessions === 1 ? "" : "s"}{run.review ? "" : ", not reviewed by another agent"}
+            {risk && `. Risk of the change: ${risk.level}${risk.signals.length ? ` (${risk.signals.join("; ")})` : ""}`}</p>
+        )}
         {Object.entries(run.skipped ?? {}).map(([role, why]) => <p key={role}><Badge tone="wait">No {role}</Badge> {why}</p>)}
         <label>Instructions, if you want changes<textarea rows={2} value={comment} onChange={(e) => setComment(e.target.value)} /></label>
+        {doubtful && <pre className="concerns">{detail.concerns}</pre>}
         {doubtful && (
           <label className="check"><input type="checkbox" checked={accepted} onChange={(e) => setAccepted(e.target.checked)} />{" "}
-            I have looked at the concerns under Checks and accept them</label>
+            I have looked at this and accept it</label>
         )}
         <div className="actions">
           <Action kind="primary" disabled={doubtful && !accepted} run={post("decision", { choice: "approve", ...(doubtful ? { accept_concerns: true } : {}) })}>{planning ? "Approve plan" : "Approve and integrate"}</Action>
@@ -195,8 +203,10 @@ function Decision({ detail, reload }: { detail: RunDetail; reload: () => void })
     return (
       <Panel title="This run has stopped">
         <p>Its workspace is preserved{run.workspace && <> in <code>{run.workspace.worktree}</code></>}.</p>
+        <label>New cost limit for the whole run (USD), if it reached the old one
+          <input type="number" min="0.01" step="0.01" value={limit} onChange={(e) => setLimit(e.target.value)} placeholder="Unchanged" /></label>
         <div className="actions">
-          <Action kind="primary" run={post("resume")}>Resume</Action>
+          <Action kind="primary" run={post("resume", limit ? { max_cost_usd: Number(limit) } : undefined)}>Resume</Action>
           {!run.interrupted && <Action kind="danger" run={post("decision", { choice: "reject" })}>Reject</Action>}
         </div>
       </Panel>
@@ -234,6 +244,7 @@ export function RunPage({ id }: { id: string }) {
       <Decision detail={detail.data} reload={detail.reload} />
       {run.answer && <Panel title="Answer"><pre className="answer">{run.answer}</pre></Panel>}
       {run.review && <Panel title="Review"><ReviewView review={run.review} /></Panel>}
+      {diff.error && <Problem message={`The changes cannot be shown: ${diff.error}`} />}
       {files.length > 0 && <Panel title={`Changes in ${files.length} file${files.length === 1 ? "" : "s"}`}>{files.map((f) => <FileDiff key={f.path} file={f} />)}</Panel>}
       {detail.data.tests.length > 0 && (
         <Panel title="Checks">

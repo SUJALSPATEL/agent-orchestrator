@@ -72,6 +72,8 @@ main > .actions { margin-bottom: 1.1rem; }
 .new-run { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0 .9rem; }
 .new-run .wide, .new-run .problem, .new-run .hint { grid-column: 1 / -1; }
 .new-run button { justify-self: start; }
+.new-run .check { align-self: center; margin-top: .6rem; }
+.check input { width: auto; }
 
 ul, ol { padding: 0; margin: 0; }
 .runs, .agents, .activity, .phases, .tests, .findings { list-style: none; }
@@ -89,6 +91,8 @@ th, td { text-align: right; padding: .4rem .6rem; border-top: 1px solid var(--li
 thead th { border: 0; color: var(--soft); font-weight: 500; font-size: .82rem; white-space: nowrap; }
 th:first-child { text-align: left; padding-left: 0; font-weight: 500; }
 .bar-column { width: 32%; vertical-align: middle; }
+.track { background: var(--sunken); border-radius: 0 4px 4px 0; }
+.concerns { background: var(--sunken); border-radius: 7px; padding: .7rem .85rem; margin-bottom: 1rem; }
 .bar { height: 10px; background: var(--accent); border-radius: 0 4px 4px 0; }
 
 .run-title h1 { margin-bottom: .4rem; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
@@ -99,7 +103,7 @@ th:first-child { text-align: left; padding-left: 0; font-weight: 500; }
 .prose { max-width: 75ch; }
 .prose ol { padding-left: 1.4rem; }
 .prose li { margin-bottom: .25rem; }
-.findings li { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr); gap: .6rem; align-items: baseline; padding: .3rem 0; }
+.findings li { display: grid; grid-template-columns: 11rem minmax(0, 1fr); gap: .6rem; align-items: baseline; padding: .3rem 0; }
 .answer { font-family: inherit; font-size: inherit; max-width: 75ch; }
 .tests pre, .activity pre { background: var(--sunken); border-radius: 7px; padding: .7rem .85rem; margin: .4rem 0; max-height: 28rem; overflow: auto; }
 .tests li { padding: .25rem 0; }

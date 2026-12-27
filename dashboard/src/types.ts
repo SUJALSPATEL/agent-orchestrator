@@ -50,6 +50,8 @@ export interface Run {
   /** The change merged with newer commits of the target branch. */
   combined: { target_commit: string; commit: string; verification: Verification } | null;
   review: Review | null;
+  /** What the change itself says about its risk. */
+  change_risk?: { level: string; signals: string[]; needs_review: boolean } | null;
   handoff_file: string | null;
   answer: string | null;
   integrated_commit: string | null; pull_request?: string | null;
@@ -70,6 +72,7 @@ export interface Step {
   duration_ms: number | null; usage: Usage; cost: Cost; tool_calls: number; error: string | null;
   /** Whether the work held up when checked, reviewed or decided on. */
   good: boolean | null; good_reason: string | null;
+  agent_version?: string | null; retries?: number | null;
 }
 export interface TestResult {
   attempt: number; stage: Stage; command: string; passed: boolean; exit_code: number | null; timed_out: boolean;
@@ -78,6 +81,8 @@ export interface TestResult {
 export interface RunDetail {
   run: Run; steps: Step[]; tests: TestResult[];
   decisions: { gate: string; approved: boolean; comment: string | null; at: string }[];
+  /** What has to be accepted explicitly to approve the change. */
+  concerns: string | null;
 }
 export interface Diff { files: { status: string; path: string }[]; diff: string }
 
@@ -112,6 +117,11 @@ export interface Stats {
   context: { role: string; steps: number; prompt_tokens: number; input_tokens: number; cached_tokens: number }[];
   usd_per_completed_run: number | null; sessions_per_completed_run: number | null;
   first_attempt_failure_rate: number | null; review_defect_rate: number | null; acceptance_rate: number | null;
+}
+
+export interface Quota {
+  account: string; window: string; used_percent: number | null; limited: boolean;
+  resets_at: string | null; observed_at: string; source: string;
 }
 
 export interface AgentInfo {
