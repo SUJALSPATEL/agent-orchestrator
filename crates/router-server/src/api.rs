@@ -300,6 +300,14 @@ pub(crate) async fn stats(State(s): State<AppState>) -> Result<Json<router_store
     Ok(Json(s.app.store.stats().await?))
 }
 
+/// What is known already; asking the agents takes a moment and is left to runs
+/// and to `router quota`.
+pub(crate) async fn quota(
+    State(s): State<AppState>,
+) -> Result<Json<Vec<router_core::quota::Observation>>> {
+    Ok(Json(s.app.store.quota().await?))
+}
+
 #[derive(Serialize)]
 struct AgentInfo<'a> {
     #[serde(flatten)]

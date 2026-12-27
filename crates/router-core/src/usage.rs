@@ -14,6 +14,21 @@ pub struct Usage {
     pub cached_tokens: Option<u64>,
 }
 
+impl Usage {
+    /// Takes off what is known from before, of a count that includes it. A
+    /// number that is smaller than that cannot include it.
+    pub fn since(&self, before: &Usage) -> Usage {
+        let off = |all: Option<u64>, before: Option<u64>| {
+            all.map(|n| n.checked_sub(before.unwrap_or(0)).unwrap_or(n))
+        };
+        Usage {
+            input_tokens: off(self.input_tokens, before.input_tokens),
+            output_tokens: off(self.output_tokens, before.output_tokens),
+            cached_tokens: off(self.cached_tokens, before.cached_tokens),
+        }
+    }
+}
+
 impl AddAssign<&Usage> for Usage {
     fn add_assign(&mut self, other: &Usage) {
         for (mine, theirs) in [
@@ -109,6 +124,23 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn a_continued_session_is_not_counted_twice() {
+        let all = Usage {
+            input_tokens: Some(50),
+            output_tokens: Some(5),
+            cached_tokens: None,
+        };
+        let before = Usage {
+            input_tokens: Some(20),
+            output_tokens: Some(9),
+            cached_tokens: Some(1),
+        };
+        let own = all.since(&before);
+        assert_eq!((own.input_tokens, own.output_tokens), (Some(30), Some(5)));
+        assert_eq!(own.cached_tokens, None);
     }
 
     #[test]

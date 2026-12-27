@@ -7,13 +7,14 @@ use crate::{
 use async_trait::async_trait;
 use router_core::{Capabilities, Capability, Cost, Usage, config::Adapter, usage::Pricing};
 use router_providers::{ChatRequest, Message, ModelProvider, ProviderError};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 pub struct ModelAgent {
     /// `Err` explains why the provider cannot be used, such as a missing key.
     pub provider: Result<Arc<dyn ModelProvider>, String>,
     pub model: String,
-    pub pricing: Option<Pricing>,
+    /// By model, since a task can ask for another one.
+    pub pricing: BTreeMap<String, Pricing>,
     pub max_turns: u32,
     pub has_tools: bool,
     /// Size of the conversation above which old tool results are dropped.
@@ -44,10 +45,12 @@ impl From<ProviderError> for AgentError {
             ProviderError::MissingKey(_) | ProviderError::Unauthorized(_) => {
                 Self::Auth(error.to_string())
             }
-            ProviderError::Network(_)
-            | ProviderError::Quota(_)
-            | ProviderError::RateLimited(_)
-            | ProviderError::Interrupted(_) => Self::Unavailable(error.to_string()),
+            ProviderError::Quota(_) | ProviderError::RateLimited(_) => {
+                Self::RateLimited(error.to_string())
+            }
+            ProviderError::Network(_) | ProviderError::Interrupted(_) => {
+                Self::Unavailable(error.to_string())
+            }
             ProviderError::Protocol(_) => Self::Protocol(error.to_string()),
             ProviderError::Http { .. } | ProviderError::ToolsUnsupported => {
                 Self::Failed(error.to_string())
@@ -111,6 +114,7 @@ impl ModelAgent {
             .as_ref()
             .map_err(|e| AgentError::Unavailable(e.clone()))?;
         let model = task.model.as_deref().unwrap_or(&self.model);
+        let pricing = self.pricing.get(model);
         report.model = Some(model.to_string());
         let tools = if self.has_tools {
             tools::specs(task.may_write, &context.policy)
@@ -151,6 +155,7 @@ impl ModelAgent {
                 Err(ProviderError::Interrupted(why)) if interruptions < RETRIES => {
                     tracing::debug!(%why, "asking for an interrupted reply again");
                     interruptions += 1;
+                    report.retries = Some(report.retries.unwrap_or(0) + 1);
                     if let Some(usd) = report.cost.usd() {
                         report.cost = Cost::Estimated { usd };
                     }
@@ -169,10 +174,7 @@ impl ModelAgent {
                 .map(|(sum, usd)| sum + usd);
             // Something is known even if some replies state no charge.
             let partly = before.zip(reply.reported_cost_usd).map(|(a, b)| a + b);
-            report.cost = match (
-                charged,
-                self.pricing.and_then(|p| p.estimate(&report.usage)),
-            ) {
+            report.cost = match (charged, pricing.and_then(|p| p.estimate(&report.usage))) {
                 (Some(usd), _) => Cost::Reported { usd },
                 (None, Some(usd)) => Cost::Estimated { usd },
                 (None, None) => partly

@@ -7,12 +7,13 @@
 //! * State changes and the events describing them commit together.
 
 mod measure;
+mod quota;
 mod records;
 mod retention;
 mod slots;
 
 pub use measure::{AgentStats, ContextRow, CostRow, OutcomeRow, Stats};
-pub use records::{DecisionRecord, StepRecord, StepStatus, TestRecord};
+pub use records::{DecisionRecord, Fate, StepRecord, StepStatus, TestRecord};
 
 pub use slots::Ticket;
 
@@ -28,7 +29,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// A lease not renewed for this long belongs to a dead process.
 pub const LEASE_EXPIRY: Duration = Duration::from_secs(20);
@@ -177,6 +178,11 @@ impl Store {
         }
         if version < 5 {
             sqlx::raw_sql(include_str!("schema_v5.sql"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        if version < 6 {
+            sqlx::raw_sql(include_str!("schema_v6.sql"))
                 .execute(&mut *tx)
                 .await?;
         }

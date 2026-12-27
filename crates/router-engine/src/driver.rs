@@ -16,7 +16,7 @@ use router_core::{
     run::{RepairCause, WorkspaceInfo},
     verification::{ConcernKind, Stage, Status},
 };
-use router_store::{Heartbeat, LEASE_EXPIRY, Lease, StoreError, Ticket};
+use router_store::{Fate, Heartbeat, LEASE_EXPIRY, Lease, StoreError, Ticket};
 use router_workspace::{
     GitError, Repo, Workspace,
     github::{GitHub, NewPullRequest},
@@ -552,11 +552,16 @@ impl<'a> Driver<'a> {
             Status::Failed | Status::Regression | Status::Compromised => Some(false),
             _ => None,
         };
-        if let Some(good) = worked
-            && let Some(step) = self.engine.store.last_writing_step(self.run.id).await?
-        {
-            let reason = format!("checks: {}", status.as_str().replace('_', " "));
-            self.engine.store.grade_step(step.id, good, &reason).await?;
+        if let Some(step) = self.engine.store.last_writing_step(self.run.id).await? {
+            if let Some(good) = worked {
+                let reason = format!("checks: {}", status.as_str().replace('_', " "));
+                self.engine.store.grade_step(step.id, good, &reason).await?;
+            }
+            let fate = Fate {
+                checks: Some(status.as_str().into()),
+                ..Default::default()
+            };
+            self.engine.store.save_fate(step.id, &fate).await?;
         }
         let marked = verification
             .concerns
@@ -678,6 +683,14 @@ impl<'a> Driver<'a> {
             independent: review.independent,
         })
         .await?;
+        if let Some(step) = self.engine.store.last_writing_step(self.run.id).await? {
+            let fate = Fate {
+                review: Some(review.verdict.as_str().into()),
+                findings: u32::try_from(review.findings.len()).ok(),
+                ..Default::default()
+            };
+            self.engine.store.save_fate(step.id, &fate).await?;
+        }
         let wants_changes = review.verdict == Verdict::RequestChanges;
         self.run.review = Some(review);
         let limit = self.profile()?.max_review_repairs;
@@ -750,6 +763,13 @@ impl<'a> Driver<'a> {
             }
             Ok(Some(commit)) => {
                 self.run.integrated_commit = Some(commit);
+                if let Some(step) = self.engine.store.last_writing_step(self.run.id).await? {
+                    let fate = Fate {
+                        integrated: Some(true),
+                        ..Default::default()
+                    };
+                    self.engine.store.save_fate(step.id, &fate).await?;
+                }
                 self.run.error = None;
                 Ok(self.go(RunState::Completed, None).await?)
             }

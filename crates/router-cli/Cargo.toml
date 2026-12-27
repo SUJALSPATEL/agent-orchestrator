@@ -11,6 +11,7 @@ name = "router"
 path = "src/main.rs"
 
 [dependencies]
+chrono.workspace = true
 clap.workspace = true
 router-core.workspace = true
 router-engine.workspace = true

@@ -3,6 +3,7 @@
 use router_core::{
     Cost, EventKind, RunState, Usage,
     handoff::Review,
+    quota::Observation,
     verification::{Stage, Status as VerificationStatus, Verification},
 };
 use router_engine::{
@@ -367,6 +368,65 @@ pub fn checks(checks: &[Check]) -> String {
         }
     }
     out
+}
+
+/// How an amount of time from now reads.
+fn from_now(at: chrono::DateTime<chrono::Utc>) -> String {
+    let minutes = (at - chrono::Utc::now()).num_minutes().max(0);
+    match minutes {
+        0..60 => format!("{minutes} min"),
+        60..2880 => format!("{} h {} min", minutes / 60, minutes % 60),
+        _ => format!("{} days", minutes / 1440),
+    }
+}
+
+pub fn quota(known: &[Observation], details: &[(String, String)]) -> String {
+    let now = chrono::Utc::now();
+    let mut out = String::new();
+    for o in known {
+        let window = o.window.replace('_', " ");
+        let used = match (o.limited, o.used_percent) {
+            _ if !o.is_current(now) => paint(Tone::Dim, "was reset since; not known"),
+            (true, _) => paint(Tone::Bad, "used up"),
+            (false, Some(used)) => {
+                let tone = if used >= 80.0 { Tone::Warn } else { Tone::Good };
+                paint(tone, &format!("{used:.0}% used"))
+            }
+            (false, None) => "available; amount not stated".into(),
+        };
+        let reset = o
+            .resets_at
+            .filter(|at| *at > now)
+            .map_or(String::new(), |at| format!(", resets in {}", from_now(at)));
+        let age = (now - o.observed_at).num_minutes();
+        out.push_str(&format!(
+            "{:<8} {window:<16} {used}{reset}  {}\n",
+            clean(&o.account),
+            paint(Tone::Dim, &format!("({}, {age} min ago)", o.source))
+        ));
+    }
+    for (account, detail) in details {
+        if !known
+            .iter()
+            .any(|o| o.account == *account && o.is_current(now))
+        {
+            out.push_str(&format!("{account:<8} not known: {}\n", clean(detail)));
+        }
+    }
+    if out.is_empty() {
+        out.push_str("No enabled agent uses a subscription whose limits can be read.\n");
+    }
+    out.push_str("These concern the whole account, other programs included.");
+    out
+}
+
+/// For Claude Code's status line.
+pub fn quota_line(seen: &[Observation]) -> String {
+    let parts = seen.iter().filter_map(|o| {
+        let window = if o.window == "five_hour" { "5h" } else { "7d" };
+        Some(format!("{window} {:.0}%", o.used_percent?))
+    });
+    parts.collect::<Vec<_>>().join(" | ")
 }
 
 pub fn stats(stats: &Stats) -> String {

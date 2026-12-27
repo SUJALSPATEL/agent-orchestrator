@@ -79,9 +79,11 @@ pub struct Stats {
     pub acceptance_rate: Option<f64>,
 }
 
-/// 1 if a step's work held up, 0 if it did not, NULL if that is not known.
-const GOOD: &str =
-    "(CASE WHEN status = 'failed' OR outcome = 'bad' THEN 0 WHEN outcome = 'good' THEN 1 END)";
+/// 1 if a step's work held up, 0 if it did not, NULL if that is not known. That
+/// a service could not be used says nothing about the quality of its work.
+const GOOD: &str = "(CASE WHEN outcome = 'bad' THEN 0 WHEN outcome = 'good' THEN 1
+    WHEN coalesce(error_kind, '') IN ('unavailable', 'auth', 'rate_limit', 'protocol', 'budget', 'interrupted') THEN NULL
+    WHEN status = 'failed' THEN 0 END)";
 
 impl Store {
     pub async fn stats(&self) -> Result<Stats> {

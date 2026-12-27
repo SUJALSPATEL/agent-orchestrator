@@ -5,15 +5,16 @@ use crate::{
     driver::{Driver, Halt, Phase, millis},
     engine::open,
 };
-use router_agents::{AgentContext, AgentError, AgentEvent, AgentReport, AgentTask};
+use router_agents::{AgentContext, AgentError, AgentEvent, AgentReport, AgentTask, QuotaWindow};
 use router_core::{
-    Capability, Cost, CostTier, EventKind, Role,
+    Capability, Cost, CostTier, EventKind, Role, Usage,
     budget::{Budget, Spent},
     config::{Adapter, Profile},
     handoff::Plan,
+    quota::{self, Observation},
     routing::{self, Candidate, Query, RoutingError},
 };
-use router_store::{StepRecord, StepStatus};
+use router_store::{Fate, StepRecord, StepStatus};
 use router_workspace::verify;
 use std::{
     path::PathBuf,
@@ -26,6 +27,8 @@ use uuid::Uuid;
 /// Streamed text is stored in pieces of about this size, or this often.
 const FLUSH_BYTES: usize = 2048;
 const FLUSH_EVERY: Duration = Duration::from_millis(400);
+/// How old what is known about a subscription's limits may be before asking.
+const QUOTA_AGE: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
 
 pub(crate) struct Done {
     pub text: String,
@@ -49,6 +52,16 @@ impl From<String> for Prompt {
     }
 }
 
+const PARTIAL_WORK: &str = "\n\n## State of the directory\n\nAnother agent started on this and did not \
+finish. What it changed is still there and may be incomplete: look at it first, then keep, correct or \
+replace it.";
+
+struct Supervised {
+    agent: AgentReport,
+    /// Whether it used any tool before it ended.
+    tried: bool,
+}
+
 impl Driver<'_> {
     pub async fn agent(
         &mut self,
@@ -56,7 +69,7 @@ impl Driver<'_> {
         prompt: impl Into<Prompt>,
         escalating: bool,
     ) -> Phase<Done> {
-        let prompt = prompt.into();
+        let mut prompt = prompt.into();
         let profile = self.profile()?;
         let mut failed: Vec<String> = Vec::new();
         let mut last_error = String::new();
@@ -82,7 +95,8 @@ impl Driver<'_> {
                 rejected: route.rejected,
             })
             .await?;
-            if role.writes() && !self.run.authors.contains(&agent) {
+            let new_author = role.writes() && !self.run.authors.contains(&agent);
+            if new_author {
                 // Recorded before it starts: even an interrupted agent may
                 // have written something.
                 self.run.authors.push(agent.clone());
@@ -96,13 +110,13 @@ impl Driver<'_> {
                 self.vacate(tickets).await?;
                 report
             };
-            match report.result {
+            match report.agent.result {
                 Ok(text) => {
                     return Ok(Done {
                         text,
                         agent,
                         step,
-                        handoff: report.handoff,
+                        handoff: report.agent.handoff,
                     });
                 }
                 Err(AgentError::Cancelled) => return Err(Halt::Cancelled),
@@ -110,6 +124,16 @@ impl Driver<'_> {
                     return Err(Halt::Attention("the cost limit was reached".into()));
                 }
                 Err(e) => {
+                    if role.writes() && report.tried {
+                        prompt.continued = None;
+                        if !prompt.full.ends_with(PARTIAL_WORK) {
+                            prompt.full.push_str(PARTIAL_WORK);
+                        }
+                    } else if new_author {
+                        // It never got to do anything.
+                        self.run.authors.retain(|a| *a != agent);
+                        self.save().await?;
+                    }
                     last_error = format!("{agent}: {e}");
                     self.warn(format!("{agent} could not complete the {role} step: {e}"))
                         .await?;
@@ -143,7 +167,12 @@ impl Driver<'_> {
                 probes = self.engine.registry.probe(enabled) => probes,
                 () = self.cancel.cancelled() => return Err(Halt::Cancelled),
             };
+            tokio::select! {
+                done = self.engine.refresh_quota(QUOTA_AGE) => { done?; }
+                () = self.cancel.cancelled() => return Err(Halt::Cancelled),
+            }
         }
+        let quota = self.engine.store.quota().await?;
         let history = self
             .engine
             .store
@@ -155,20 +184,26 @@ impl Driver<'_> {
             (today.get(id).copied().unwrap_or(0) >= limit)
                 .then(|| format!("your limit of {limit} sessions per day is used up"))
         };
-        let candidates = self
-            .probes
-            .iter()
-            .filter_map(|(id, probe)| {
-                let candidate = Candidate {
-                    capabilities: self.engine.registry.get(id)?.capabilities(),
-                    unavailable: (!probe.available)
-                        .then(|| probe.detail.clone())
-                        .or_else(|| used_up(id)),
-                    history: history.get(id).copied().unwrap_or_default(),
-                };
-                Some((id.clone(), candidate))
-            })
-            .collect();
+        let candidates =
+            self.probes
+                .iter()
+                .filter_map(|(id, probe)| {
+                    let candidate = Candidate {
+                        capabilities: self.engine.registry.get(id)?.capabilities(),
+                        unavailable: (!probe.available)
+                            .then(|| probe.detail.clone())
+                            .or_else(|| used_up(id)),
+                        history: history.get(id).copied().unwrap_or_default(),
+                        quota: self.engine.config.agents[id].adapter.account().and_then(
+                            |account| {
+                                let model = self.engine.config.agents[id].model.as_deref();
+                                quota::pressure(&quota, account, model, chrono::Utc::now())
+                            },
+                        ),
+                    };
+                    Some((id.clone(), candidate))
+                })
+                .collect();
         let assessment = self.assessment();
         Ok(routing::route(&Query {
             config: &self.engine.config,
@@ -243,7 +278,7 @@ impl Driver<'_> {
         model: Option<String>,
         prompt: &Prompt,
         (usd_left, seconds_left): (Option<f64>, Option<u64>),
-    ) -> Phase<(Uuid, AgentReport)> {
+    ) -> Phase<(Uuid, Supervised)> {
         let engine = self.engine;
         let settings = &engine.config.agents[id];
         let Some(agent) = engine.registry.get(id) else {
@@ -270,6 +305,11 @@ impl Driver<'_> {
             good: None,
             good_reason: None,
             prompt_bytes: None,
+            agent_version: self.probes.get(id).and_then(|p| p.version.clone()),
+            ended_at: None,
+            error_kind: None,
+            retries: None,
+            fate: Fate::default(),
         };
         engine.store.save_step(&step).await?;
         self.event(EventKind::AgentStarted {
@@ -307,6 +347,7 @@ impl Driver<'_> {
             .filter(|_| latest_author && resume_session.is_some());
         let sent = continued_prompt.as_ref().unwrap_or(&prompt.full);
         step.prompt_bytes = u32::try_from(sent.len()).ok();
+        let resumed = resume_session.clone();
         let task = AgentTask {
             role,
             prompt: prompt.full.clone(),
@@ -336,6 +377,7 @@ impl Driver<'_> {
         let mut log = StepLog {
             driver: self,
             step: step.id,
+            account: settings.adapter.account(),
             pending: None,
             tool_calls: 0,
         };
@@ -384,12 +426,29 @@ impl Driver<'_> {
             self.warn("An agent changed settings or hooks in the `.git` of its directory. They have no effect and were replaced")
                 .await?;
         }
+        // Some agents only know the total of a session that was continued.
+        if report.cumulative && report.session_id == resumed {
+            let steps = engine.store.steps(self.run.id).await?;
+            let (mut usage, mut usd) = (Usage::default(), 0.0);
+            for earlier in steps.iter().filter(|s| s.session_id == resumed) {
+                usage += &earlier.usage;
+                usd += earlier.cost.usd().unwrap_or(0.0);
+            }
+            report.usage = report.usage.since(&usage);
+            if let Cost::Estimated { usd: total } = report.cost
+                && total >= usd
+            {
+                report.cost = Cost::Estimated { usd: total - usd };
+            }
+        }
         if report.cost == Cost::Unknown {
             let used = report.model.as_ref().or(step.model.as_ref());
             let pricing = used.and_then(|m| engine.config.pricing.get(m));
             report.cost = match pricing.and_then(|p| p.estimate(&report.usage)) {
                 Some(usd) => Cost::Estimated { usd },
-                None if settings.cost_tier == CostTier::Subscription => Cost::Subscription,
+                None if settings.cost_tier == CostTier::Subscription && !report.pays_per_use => {
+                    Cost::Subscription
+                }
                 // Not a guess: the user says that it is free.
                 None if settings.cost_tier == CostTier::Free => Cost::Estimated { usd: 0.0 },
                 None => Cost::Unknown,
@@ -402,6 +461,30 @@ impl Driver<'_> {
             Err(AgentError::Cancelled) => StepStatus::Cancelled,
             Err(_) => StepStatus::Failed,
         };
+        step.error_kind = match &report.result {
+            Err(_) if timed_out => Some("timeout".into()),
+            Err(e) => Some(e.kind().into()),
+            Ok(_) => None,
+        };
+        if let (Err(AgentError::RateLimited(_)), Some(account)) =
+            (&report.result, settings.adapter.account())
+        {
+            // The refusal itself says neither how long nor which window.
+            let known = engine.store.quota().await?;
+            let now = chrono::Utc::now();
+            if !quota::pressure(&known, account, None, now).is_some_and(|p| p.limited) {
+                let refusal = QuotaWindow {
+                    window: "session".into(),
+                    used_percent: None,
+                    limited: true,
+                    resets_at: None,
+                };
+                engine.save_quota(account, vec![refusal], "refusal").await?;
+            }
+        }
+        step.ended_at = Some(chrono::Utc::now());
+        step.retries = report.retries;
+        step.agent_version = report.version.clone().or(step.agent_version);
         step.duration_ms = Some(millis(started.elapsed()));
         step.model = report.model.clone().or(step.model);
         step.usage = report.usage.clone();
@@ -430,7 +513,72 @@ impl Driver<'_> {
             error: step.error,
         })
         .await?;
-        Ok((step.id, report))
+        let tried = step.tool_calls > 0;
+        Ok((
+            step.id,
+            Supervised {
+                agent: report,
+                tried,
+            },
+        ))
+    }
+}
+
+impl crate::Engine {
+    /// Asks agents for the limits of their subscriptions, if what is known
+    /// is older than `age`. That it cannot be found out is not a problem.
+    pub async fn refresh_quota(
+        &self,
+        age: chrono::TimeDelta,
+    ) -> Result<Vec<(String, String)>, crate::EngineError> {
+        let known = self.store.quota().await?;
+        let mut asked = std::collections::BTreeSet::new();
+        let mut questions = tokio::task::JoinSet::new();
+        for (id, agent) in self.config.enabled_agents() {
+            let Some(account) = agent.adapter.account() else {
+                continue;
+            };
+            let recent = known
+                .iter()
+                .any(|o| o.account == account && chrono::Utc::now() - o.observed_at < age);
+            if recent || !asked.insert(account) {
+                continue;
+            }
+            if let Some(agent) = self.registry.get(id).cloned() {
+                questions.spawn(async move { (account, agent.quota().await) });
+            }
+        }
+        let mut details = Vec::new();
+        while let Some(answer) = questions.join_next().await {
+            if let Ok((account, Some(report))) = answer {
+                details.push((account.to_string(), report.detail));
+                self.save_quota(account, report.windows, "asked").await?;
+            }
+        }
+        Ok(details)
+    }
+
+    pub(crate) async fn save_quota(
+        &self,
+        account: &str,
+        windows: Vec<QuotaWindow>,
+        source: &str,
+    ) -> Result<(), crate::EngineError> {
+        for seen in windows {
+            let observation = Observation {
+                account: account.into(),
+                window: seen.window,
+                used_percent: seen.used_percent,
+                limited: seen.limited,
+                resets_at: seen
+                    .resets_at
+                    .and_then(|s| chrono::DateTime::from_timestamp(s, 0)),
+                observed_at: chrono::Utc::now(),
+                source: source.into(),
+            };
+            self.store.save_quota(&observation).await?;
+        }
+        Ok(())
     }
 }
 
@@ -438,6 +586,7 @@ impl Driver<'_> {
 struct StepLog<'a, 'b> {
     driver: &'a Driver<'b>,
     step: Uuid,
+    account: Option<&'static str>,
     /// Text not yet stored, and whether it is reasoning.
     pending: Option<(bool, String)>,
     tool_calls: u32,
@@ -459,6 +608,13 @@ impl StepLog<'_, '_> {
                         detail,
                     })
                     .await?)
+            }
+            AgentEvent::Quota(windows) => {
+                if let Some(account) = self.account {
+                    let engine = self.driver.engine;
+                    engine.save_quota(account, windows, "session").await?;
+                }
+                Ok(())
             }
             AgentEvent::Permission { action, decision } => {
                 self.flush().await?;

@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { buildOptions, ClaudeRun, toAction } from "../src/claude.ts";
 import { CodexRun, threadOptions } from "../src/codex.ts";
+import { claudeWindow, codexWindows } from "../src/quota.ts";
 import type { Action, AgentEvent, RunContext, RunParams } from "../src/protocol.ts";
 
 const params: RunParams = { agent: "claude", prompt: "p", cwd: "/w", access: "read_only" };
@@ -82,6 +83,46 @@ test("Codex is sandboxed according to the role and reports its turn", () => {
   const result = run.finish();
   assert.deepEqual([result.text, result.sessionId, result.usage.inputTokens, result.error], ["done", "t", 5, undefined]);
   assert.deepEqual(events.map((e) => e.type), ["session", "tool", "text"]);
+});
+
+test("resumed, limited and interrupted sessions are accounted for", () => {
+  const { context, events } = recorder();
+  const run = new ClaudeRun(context, true);
+  const usage = (output_tokens: number) => ({ input_tokens: 1, cache_read_input_tokens: 2, output_tokens });
+  // The same message arrives once per block of content.
+  for (const [id, output] of [["a", 1], ["a", 5], ["b", 7]] as const) {
+    run.handle({ type: "assistant", error: "rate_limit", message: { id, content: [], usage: usage(output) } } as any);
+  }
+  run.handle({ type: "system", subtype: "api_retry" } as any);
+  const info = { status: "rejected", rateLimitType: "five_hour", utilization: 1.02, resetsAt: 9 };
+  run.handle({ type: "rate_limit_event", rate_limit_info: info } as any);
+  const partial = run.finish();
+  assert.deepEqual(partial.usage, { inputTokens: 6, outputTokens: 12, cachedTokens: 4 });
+  assert.deepEqual([partial.error?.kind, partial.retries, partial.cumulative], ["rate_limit", 1, undefined]);
+  assert.deepEqual(events, [
+    { type: "quota", windows: [{ window: "five_hour", usedPercent: 100, limited: true, resetsAt: 9 }] },
+  ]);
+
+  const whole = { type: "result", subtype: "success", result: "", session_id: "s", modelUsage: {}, total_cost_usd: 1 };
+  run.handle(whole as any);
+  assert.equal(run.finish().cumulative, true, "the total of a resumed session includes what came before");
+
+  const codex = new CodexRun(context);
+  codex.handle({ type: "turn.failed", error: { message: "You've hit your usage limit." } });
+  assert.equal(codex.finish().error?.kind, "rate_limit");
+});
+
+test("limits are reported in the providers' own windows", () => {
+  const primary = { usedPercent: 40, windowDurationMins: 300, resetsAt: 7 };
+  assert.deepEqual(codexWindows({ primary, secondary: { usedPercent: 100, windowDurationMins: 10_080 } }), [
+    { window: "five_hour", usedPercent: 40, limited: false, resetsAt: 7 },
+    { window: "seven_day", usedPercent: 100, limited: true },
+  ]);
+  assert.deepEqual(codexWindows(undefined), []);
+  assert.deepEqual(claudeWindow({ status: "allowed", rateLimitType: "seven_day", utilization: 0.25 }), {
+    window: "seven_day", usedPercent: 25, limited: false,
+  });
+  assert.equal(claudeWindow({ status: "allowed" }), undefined);
 });
 
 test("the worker process answers over stdio and exits with its host", async () => {

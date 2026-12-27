@@ -33,6 +33,8 @@ pub struct Scripted {
     pub prompts: Mutex<Vec<(Role, String)>>,
     pub hang: bool,
     pub cost: Cost,
+    /// Changes what is reported beside the result.
+    pub adjust: fn(&mut AgentReport, usize),
 }
 
 #[async_trait]
@@ -57,6 +59,7 @@ impl CodingAgent for Scripted {
         let mut report = AgentReport::new((self.act)(task, call));
         report.cost = self.cost;
         report.session_id = Some("session".into());
+        (self.adjust)(&mut report, call);
         report
     }
 }
@@ -70,6 +73,7 @@ pub fn scripted(
         prompts: Mutex::default(),
         hang: false,
         cost: Cost::Unknown,
+        adjust: |_, _| {},
     }
 }
 

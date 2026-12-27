@@ -68,6 +68,7 @@ router approve 1a2b3c4d --pr    # open a pull request instead of merging here
 | `approve`, `revise -m "..."`, `reject` | Decide about a plan or a finished change (`approve --accept-concerns` if the checks leave doubts) |
 | `resume`, `cancel`, `clean`, `prune` | Continue, stop, remove finished workspaces, or delete old history |
 | `agents`, `providers`, `stats`, `doctor` | Availability, cost and reliability |
+| `quota` | How much of your Claude and Codex limits is used up |
 | `config`, `config path`, `config trust` | Show settings, or accept a project's settings |
 
 Add `--json` for scripts. `run` exits with 0 when it finished or is waiting for you, 2 when it

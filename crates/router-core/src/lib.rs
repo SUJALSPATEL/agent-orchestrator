@@ -12,6 +12,7 @@ pub mod domain;
 pub mod event;
 pub mod handoff;
 pub mod permission;
+pub mod quota;
 pub mod redact;
 pub mod routing;
 pub mod run;

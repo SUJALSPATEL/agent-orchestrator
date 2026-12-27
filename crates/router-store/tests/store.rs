@@ -1,5 +1,6 @@
 use router_core::{
-    Cost, EventKind, Role, RunRecord, RunState, TaskKind, Usage, redact::Redactor, run::RunRequest,
+    Cost, EventKind, Role, RunRecord, RunState, TaskKind, Usage, quota::Observation,
+    redact::Redactor, run::RunRequest,
 };
 use router_store::{Heartbeat, StepRecord, StepStatus, Store, StoreError};
 use uuid::Uuid;
@@ -81,6 +82,11 @@ fn step(run_id: Uuid, status: StepStatus, cost: Cost) -> StepRecord {
         good: None,
         good_reason: None,
         prompt_bytes: Some(400),
+        agent_version: Some("1.2".into()),
+        ended_at: None,
+        error_kind: None,
+        retries: None,
+        fate: Default::default(),
     }
 }
 
@@ -245,6 +251,33 @@ async fn statistics_keep_reported_estimated_and_unknown_costs_apart() {
     assert_eq!(history().await, (3, 1), "later evidence replaces earlier");
     let row = &store.stats().await.unwrap().outcomes[0];
     assert_eq!((row.steps, row.judged, row.good), (3, 3, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_latest_observation_of_each_limit_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir).await;
+    let see = async |window: &str, used, minutes| {
+        let observation = Observation {
+            account: "codex".into(),
+            window: window.into(),
+            used_percent: Some(used),
+            limited: false,
+            resets_at: None,
+            observed_at: chrono::Utc::now() - chrono::TimeDelta::minutes(minutes),
+            source: "test".into(),
+        };
+        store.save_quota(&observation).await.unwrap();
+    };
+    see("five_hour", 10.0, 9).await;
+    see("five_hour", 20.0, 8).await;
+    see("five_hour", 20.0, 1).await;
+    see("seven_day", 5.0, 1).await;
+    let known = store.quota().await.unwrap();
+    assert_eq!(known.len(), 2);
+    assert_eq!(known[0].used_percent, Some(20.0));
+    let age = chrono::Utc::now() - known[0].observed_at;
+    assert!(age.num_minutes() < 5, "seen again: {age}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

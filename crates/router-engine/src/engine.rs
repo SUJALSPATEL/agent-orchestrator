@@ -7,7 +7,7 @@ use router_core::{
     config::ConfigError,
     run::{RepairCause, RunRequest, WorkspaceInfo},
 };
-use router_store::{DecisionRecord, Lease, Store, StoreError};
+use router_store::{DecisionRecord, Fate, Lease, Store, StoreError};
 use router_workspace::{GitError, Repo, Workspace, git::ChangedFile, workspace};
 use std::{
     path::{Path, PathBuf},
@@ -277,6 +277,11 @@ impl Engine {
                 _ => (false, "a person asked for changes"),
             };
             self.store.grade_step(step.id, good, reason).await?;
+            let fate = Fate {
+                accepted: Some(good),
+                ..Default::default()
+            };
+            self.store.save_fate(step.id, &fate).await?;
         }
         let event = EventKind::Decision {
             gate: gate.into(),

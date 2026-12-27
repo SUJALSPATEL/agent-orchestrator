@@ -17,6 +17,8 @@ unused_must_use = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+# They are copied around and add up on small stacks, first of all in debug builds.
+large_futures = "deny"
 
 [workspace.dependencies]
 router-core = { path = "crates/router-core" }

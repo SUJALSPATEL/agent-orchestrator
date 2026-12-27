@@ -445,6 +445,15 @@ impl Profile {
 }
 
 impl Adapter {
+    /// The subscription whose allowance its sessions use up.
+    pub fn account(self) -> Option<&'static str> {
+        match self {
+            Self::ClaudeSdk => Some("claude"),
+            Self::CodexSdk => Some("codex"),
+            _ => None,
+        }
+    }
+
     /// What the adapter supports before asking the agent itself.
     pub fn capabilities(self) -> crate::Capabilities {
         use Capability::*;

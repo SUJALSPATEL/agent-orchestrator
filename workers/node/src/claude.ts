@@ -1,6 +1,7 @@
 import type { HookCallback, Options, PermissionResult, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { capture, findProgram, stringOption } from "./programs.ts";
 import type { Action, Agent, AgentOffer, ErrorKind, RunContext, RunParams, RunResult } from "./protocol.ts";
+import { claudeWindow } from "./quota.ts";
 import { errorMessage } from "./rpc.ts";
 
 const READ_TOOLS = ["Read", "Glob", "Grep", "Bash"];
@@ -109,11 +110,15 @@ export function buildOptions(params: RunParams, context: RunContext, abort: Abor
 export class ClaudeRun {
   result: RunResult = { text: "", usage: {} };
   #context: RunContext;
-  #authFailed = false;
+  #failure: ErrorKind = "failed";
+  /** Use per message, for a session that ends without a result. */
+  #seen = new Map<string, { input: number; output: number; cached: number }>();
+  #resumed: boolean;
   #finished = false;
 
-  constructor(context: RunContext) {
+  constructor(context: RunContext, resumed = false) {
     this.#context = context;
+    this.#resumed = resumed;
   }
 
   handle(message: SDKMessage): void {
@@ -123,10 +128,19 @@ export class ClaudeRun {
           this.result.sessionId = message.session_id;
           this.result.model = message.model;
           this.#context.emit({ type: "session", id: message.session_id });
+        } else if (message.subtype === "api_retry") {
+          this.result.retries = (this.result.retries ?? 0) + 1;
         }
         break;
+      case "rate_limit_event": {
+        const window = claudeWindow(message.rate_limit_info);
+        if (window) this.#context.emit({ type: "quota", windows: [window] });
+        break;
+      }
       case "assistant":
-        if (message.error === "authentication_failed") this.#authFailed = true;
+        if (message.error === "authentication_failed") this.#failure = "auth";
+        if (message.error === "rate_limit") this.#failure = "rate_limit";
+        this.#count(message.message);
         // Subagents report to the main agent, not to the user.
         if (message.parent_tool_use_id) break;
         for (const block of message.message.content) {
@@ -142,6 +156,7 @@ export class ClaudeRun {
         break;
       case "result": {
         this.#finished = true;
+        if (this.#resumed) this.result.cumulative = true;
         this.result.sessionId = message.session_id;
         this.result.estimatedCostUsd = message.total_cost_usd;
         let [input, output, cached] = [0, 0, 0];
@@ -153,9 +168,9 @@ export class ClaudeRun {
         this.result.usage = { inputTokens: input, outputTokens: output, cachedTokens: cached };
         if (message.subtype === "success") {
           this.result.text = message.result;
-          if (message.is_error) this.fail(this.#authFailed ? "auth" : "failed", message.result);
+          if (message.is_error) this.fail(this.#failure, message.result);
         } else {
-          const kind = message.subtype === "error_max_budget_usd" ? "budget" : "failed";
+          const kind = message.subtype === "error_max_budget_usd" ? "budget" : this.#failure;
           this.fail(kind, message.errors.join("; ") || message.subtype);
         }
         break;
@@ -163,12 +178,29 @@ export class ClaudeRun {
     }
   }
 
+  #count(message: { id?: string; usage?: Record<string, unknown> | unknown }): void {
+    const usage = message.usage as Record<string, unknown> | undefined;
+    if (!message.id || !usage) return;
+    const count = (name: string) => (typeof usage[name] === "number" ? (usage[name] as number) : 0);
+    const cached = count("cache_read_input_tokens");
+    this.#seen.set(message.id, {
+      input: count("input_tokens") + cached + count("cache_creation_input_tokens"),
+      output: count("output_tokens"),
+      cached,
+    });
+  }
+
   fail(kind: ErrorKind, message: string): void {
     this.result.error = { kind, message };
   }
 
   finish(): RunResult {
-    if (!this.#finished && !this.result.error) this.fail("failed", "the session ended without a result");
+    if (!this.#finished && this.#seen.size > 0) {
+      const sum = (name: "input" | "output" | "cached") =>
+        [...this.#seen.values()].reduce((total, use) => total + use[name], 0);
+      this.result.usage = { inputTokens: sum("input"), outputTokens: sum("output"), cachedTokens: sum("cached") };
+    }
+    if (!this.#finished && !this.result.error) this.fail(this.#failure, "the session ended without a result");
     return this.result;
   }
 }
@@ -192,10 +224,12 @@ export const claude: Agent = {
     if (version.code !== 0) return { ...offer, detail: `${program} could not be started` };
     let authenticated: boolean | null = null;
     let method = "";
+    let billing: AgentOffer["billing"];
     try {
       const parsed = JSON.parse(status.stdout) as { loggedIn?: boolean; authMethod?: string };
       authenticated = parsed.loggedIn ?? null;
       method = parsed.authMethod ? ` (${parsed.authMethod})` : "";
+      if (parsed.authMethod) billing = /api.?key/i.test(parsed.authMethod) ? "api" : "subscription";
     } catch {
       // Older versions cannot report their status.
     }
@@ -204,7 +238,17 @@ export const claude: Agent = {
       available: true,
       version: version.stdout.trim().split(" ")[0] ?? null,
       authenticated,
+      ...(billing ? { billing } : {}),
       detail: authenticated === false ? "not signed in; run `claude auth login`" : `Claude Code is ready${method}`,
+    };
+  },
+
+  async quota() {
+    return {
+      windows: [],
+      detail:
+        "Claude reports its limits only during a session, or to a status line: " +
+        "add `router quota record` to yours to keep them up to date",
     };
   },
 
@@ -212,7 +256,7 @@ export const claude: Agent = {
     const { query } = await import("@anthropic-ai/claude-agent-sdk");
     const abort = new AbortController();
     context.signal.addEventListener("abort", () => abort.abort(), { once: true });
-    const run = new ClaudeRun(context);
+    const run = new ClaudeRun(context, Boolean(params.resumeSession));
     try {
       for await (const message of query({ prompt: params.prompt, options: buildOptions(params, context, abort) })) {
         run.handle(message);

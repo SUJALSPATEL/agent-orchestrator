@@ -72,6 +72,27 @@ pub struct StepRecord {
     pub good_reason: Option<String>,
     /// Size of the prompt. What the agent reads by itself comes on top.
     pub prompt_bytes: Option<u32>,
+    pub agent_version: Option<String>,
+    pub ended_at: Option<DateTime<Utc>>,
+    /// What went wrong, as one word.
+    pub error_kind: Option<String>,
+    /// Requests that the agent had to repeat.
+    pub retries: Option<u32>,
+    #[serde(flatten)]
+    pub fate: Fate,
+}
+
+/// What became of the work of a step. Each is known separately: a change can
+/// pass its checks and still be rejected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fate {
+    /// Status of the checks, such as `passed` or `regression`.
+    pub checks: Option<String>,
+    /// Verdict of the last review, and how much it found.
+    pub review: Option<String>,
+    pub findings: Option<u32>,
+    pub accepted: Option<bool>,
+    pub integrated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,8 +159,10 @@ impl Store {
             "INSERT OR REPLACE INTO steps (id, run_id, role, agent, provider, model, status, started_at,
                 duration_ms, input_tokens, output_tokens, cached_tokens, cost_kind, cost_usd, tool_calls,
                 session_id, output, error, kind, outcome, outcome_reason,
-                prompt_bytes)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                prompt_bytes, agent_version, ended_at, error_kind, retries, checks, review, findings,
+                accepted, integrated)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?)",
         )
         .bind(step.id.to_string())
         .bind(step.run_id.to_string())
@@ -163,6 +186,33 @@ impl Store {
         .bind(step.good.map(outcome))
         .bind(redact(&step.good_reason))
         .bind(step.prompt_bytes)
+        .bind(&step.agent_version)
+        .bind(step.ended_at.map(millis))
+        .bind(&step.error_kind)
+        .bind(step.retries)
+        .bind(&step.fate.checks)
+        .bind(&step.fate.review)
+        .bind(step.fate.findings)
+        .bind(step.fate.accepted)
+        .bind(step.fate.integrated)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Adds what has become known about the work of a step.
+    pub async fn save_fate(&self, id: Uuid, known: &Fate) -> Result<()> {
+        sqlx::query(
+            "UPDATE steps SET checks = coalesce(?, checks), review = coalesce(?, review),
+                findings = coalesce(?, findings), accepted = coalesce(?, accepted),
+                integrated = coalesce(?, integrated) WHERE id = ?",
+        )
+        .bind(&known.checks)
+        .bind(&known.review)
+        .bind(known.findings)
+        .bind(known.accepted)
+        .bind(known.integrated)
+        .bind(id.to_string())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -201,7 +251,8 @@ impl Store {
     /// Marks steps left running by a process that died.
     pub async fn fail_orphaned_steps(&self, run_id: Uuid) -> Result<()> {
         sqlx::query(
-            "UPDATE steps SET status = 'failed', error = 'interrupted: the router process stopped'
+            "UPDATE steps SET status = 'failed', error = 'interrupted: the router process stopped',
+                error_kind = 'interrupted'
              WHERE run_id = ? AND status = 'running'",
         )
         .bind(run_id.to_string())
@@ -361,5 +412,16 @@ fn read_step(row: &SqliteRow) -> Result<StepRecord> {
             .map(|o| o == "good"),
         good_reason: row.try_get("outcome_reason")?,
         prompt_bytes: row.try_get("prompt_bytes")?,
+        agent_version: row.try_get("agent_version")?,
+        ended_at: row.try_get::<Option<i64>, _>("ended_at")?.map(from_millis),
+        error_kind: row.try_get("error_kind")?,
+        retries: row.try_get("retries")?,
+        fate: Fate {
+            checks: row.try_get("checks")?,
+            review: row.try_get("review")?,
+            findings: row.try_get("findings")?,
+            accepted: row.try_get("accepted")?,
+            integrated: row.try_get("integrated")?,
+        },
     })
 }

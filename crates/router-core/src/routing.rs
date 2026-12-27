@@ -3,6 +3,7 @@
 //! Hard constraints (enabled, role, capabilities, availability, avoidance)
 //! eliminate agents; the rest are ranked by an explainable score.
 
+use crate::quota::Pressure;
 use crate::{
     config::{Config, Profile},
     domain::{Assessment, Capabilities, Capability, CostTier, Level, Role, TaskKind},
@@ -14,6 +15,9 @@ use thiserror::Error;
 /// Measurements only influence routing once there are enough of them.
 pub const MIN_SAMPLES: u32 = 5;
 
+/// Share of a limit from which on an agent is spared if another will do.
+const SPARE_FROM: f64 = 70.0;
+
 /// What is currently known about a configured agent.
 #[derive(Debug, Clone, Default)]
 pub struct Candidate {
@@ -21,6 +25,8 @@ pub struct Candidate {
     /// Why the agent cannot be used right now; `None` when it is available.
     pub unavailable: Option<String>,
     pub history: History,
+    /// How much of its subscription is used up, if that is known.
+    pub quota: Option<Pressure>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,7 +121,10 @@ pub fn route(q: &Query<'_>) -> Result<Route, RoutingError> {
                 .contains(agent)
                 .then(|| "reserved for escalation by the profile".to_string())
         };
-        match policy.or_else(|| q.blocker(agent)) {
+        match policy
+            .or_else(|| q.blocker(agent))
+            .or_else(|| q.used_up(agent))
+        {
             Some(reason) => rejected.push(format!("{agent}: {reason}")),
             None => ranked.push((q.score(agent), agent)),
         }
@@ -165,6 +174,17 @@ impl Query<'_> {
             return Some(format!("lacks {}", missing.join(", ")));
         }
         candidate.unavailable.clone()
+    }
+
+    /// Not applied to an agent that the user names, who may know better.
+    fn used_up(&self, agent: &str) -> Option<String> {
+        let p = self.candidates.get(agent)?.quota.as_ref()?;
+        let until = p.resets_at.map_or(String::new(), |at| {
+            format!(" until {}", at.format("%Y-%m-%d %H:%M UTC"))
+        });
+        let window = p.window.replace('_', " ");
+        (p.limited || p.used_percent >= 100.0)
+            .then(|| format!("its {window} limit is used up{until}"))
     }
 
     /// Average points of the agents that have a record, if it is a good one.
@@ -231,6 +251,16 @@ impl Query<'_> {
             -price * self.profile.cost_weight,
             format!("{} cost", config.cost_tier),
         );
+
+        if let Some(p) = &candidate.quota
+            && p.used_percent > SPARE_FROM
+        {
+            let window = p.window.replace('_', " ");
+            add(
+                SPARE_FROM - p.used_percent,
+                format!("{:.0}% of its {window} limit is used", p.used_percent),
+            );
+        }
 
         let h = candidate.history;
         match h.points() {
@@ -444,6 +474,39 @@ mod tests {
             kind: Some(TaskKind::Feature),
         };
         assert_ne!(chosen(&f), first, "until its own results speak against it");
+    }
+
+    #[test]
+    fn a_nearly_used_up_subscription_is_spared() {
+        let mut f = fixture("Add pagination");
+        let chosen = |f: &Fixture| {
+            route(&f.query("balanced", Role::Implementer))
+                .unwrap()
+                .agent
+        };
+        assert_eq!(chosen(&f), "codex");
+        let set = |f: &mut Fixture, used_percent, limited| {
+            f.candidates.get_mut("codex").unwrap().quota = Some(Pressure {
+                used_percent,
+                window: "five_hour".into(),
+                limited,
+                resets_at: None,
+            });
+        };
+        set(&mut f, 60.0, false);
+        assert_eq!(chosen(&f), "codex");
+        set(&mut f, 98.0, false);
+        assert_ne!(chosen(&f), "codex");
+        set(&mut f, 60.0, true);
+        let mut q = f.query("balanced", Role::Implementer);
+        let r = route(&q).unwrap();
+        assert!(
+            r.rejected
+                .iter()
+                .any(|r| r.contains("five hour limit is used up"))
+        );
+        q.explicit = Some("codex");
+        assert_eq!(route(&q).unwrap().agent, "codex", "the user decides");
     }
 
     #[test]

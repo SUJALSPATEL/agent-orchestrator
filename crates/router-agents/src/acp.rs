@@ -139,6 +139,7 @@ impl AcpAgent {
             report.cost = Cost::Estimated { usd };
         }
         match reply?["stopReason"].as_str() {
+            _ if context.cancel.is_cancelled() => Err(AgentError::Cancelled),
             Some("end_turn") => Ok(turn.text),
             Some("cancelled") => Err(AgentError::Cancelled),
             Some("refusal") => Err(AgentError::Failed("the agent refused the task".into())),

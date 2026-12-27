@@ -1,26 +1,16 @@
 import type { ModelReasoningEffort, ThreadEvent, ThreadItem, ThreadOptions } from "@openai/codex-sdk";
-import { createRequire } from "node:module";
-import { capture, findNpmCodex, findProgram, stringOption } from "./programs.ts";
+import { bundledCodex, capture, findNpmCodex, findProgram, stringOption } from "./programs.ts";
 import type { Agent, AgentOffer, RunContext, RunParams, RunResult } from "./protocol.ts";
+import { codexQuota } from "./quota.ts";
 import { errorMessage } from "./rpc.ts";
 
 const installHint = "install Codex with `npm install -g @openai/codex`, or set options.executable";
-
-function bundled(): boolean {
-  try {
-    const codex = createRequire(createRequire(import.meta.url).resolve("@openai/codex-sdk")).resolve("@openai/codex/package.json");
-    createRequire(codex).resolve(`@openai/codex-${process.platform}-${process.arch}/package.json`);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 /** `undefined` lets the SDK use the binary that was installed with it. */
 function executable(options: Record<string, unknown> | undefined): { path?: string; found: boolean } {
   const configured = stringOption(options, "executable");
   if (configured) return { path: configured, found: true };
-  if (bundled()) return { found: true };
+  if (bundledCodex()) return { found: true };
   const path = findProgram("codex") ?? findNpmCodex();
   return path ? { path, found: true } : { found: false };
 }
@@ -33,6 +23,8 @@ export function threadOptions(params: RunParams): ThreadOptions {
     sandboxMode: params.access === "write" ? "workspace-write" : "read-only",
     approvalPolicy: "never",
     networkAccessEnabled: params.network ?? false,
+    // Searching goes through the provider and not through the sandbox.
+    ...(params.network ? {} : { webSearchMode: "disabled" as const }),
     ...(params.model ? { model: params.model } : {}),
     ...(effort ? { modelReasoningEffort: effort as ModelReasoningEffort } : {}),
   };
@@ -43,9 +35,11 @@ export class CodexRun {
   result: RunResult = { text: "", usage: {} };
   #context: RunContext;
   #completed = false;
+  #resumed: boolean;
 
-  constructor(context: RunContext) {
+  constructor(context: RunContext, resumed = false) {
     this.#context = context;
+    this.#resumed = resumed;
   }
 
   handle(event: ThreadEvent): void {
@@ -62,6 +56,8 @@ export class CodexRun {
         break;
       case "turn.completed":
         this.#completed = true;
+        // Codex states the total of the thread.
+        if (this.#resumed) this.result.cumulative = true;
         this.result.usage = {
           inputTokens: event.usage.input_tokens,
           outputTokens: event.usage.output_tokens,
@@ -102,7 +98,8 @@ export class CodexRun {
 
   fail(message: string): void {
     const auth = /\b401\b|unauthorized|not logged in|authentication/i.test(message);
-    this.result.error = { kind: auth ? "auth" : "failed", message };
+    const limited = /\b429\b|usage limit|rate limit|quota/i.test(message);
+    this.result.error = { kind: auth ? "auth" : limited ? "rate_limit" : "failed", message };
   }
 
   finish(): RunResult {
@@ -130,19 +127,29 @@ export const codex: Agent = {
     ]);
     if (version.code !== 0) return { ...offer, detail: `${path} could not be started` };
     // A key in the environment works without a stored sign-in.
-    const authenticated = status.code === 0 || Boolean(process.env["CODEX_API_KEY"]);
+    const key = Boolean(process.env["CODEX_API_KEY"]);
+    const authenticated = status.code === 0 || key;
+    const paysPerUse = key || /api key/i.test(status.stdout + status.stderr);
     return {
       ...offer,
       available: true,
       version: version.stdout.trim().split(" ").at(-1) ?? null,
       authenticated,
+      billing: paysPerUse ? "api" : "subscription",
       detail: authenticated ? "Codex is ready" : "not signed in; run `codex login`",
     };
   },
 
+  async quota(options) {
+    const { path, found } = executable(options);
+    const program = path ?? bundledCodex();
+    if (!found || !program) return { windows: [], detail: `no Codex binary was found; ${installHint}` };
+    return codexQuota(program);
+  },
+
   async run(params, context): Promise<RunResult> {
     const { Codex } = await import("@openai/codex-sdk");
-    const run = new CodexRun(context);
+    const run = new CodexRun(context, Boolean(params.resumeSession));
     const { path, found } = executable(params.options);
     if (!found) {
       run.result.error = { kind: "unavailable", message: `no Codex binary was found; ${installHint}` };

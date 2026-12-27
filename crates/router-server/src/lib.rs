@@ -102,6 +102,7 @@ fn router(state: AppState) -> Router {
         .route("/runs/{id}/cancel", post(api::cancel))
         .route("/runs/{id}/workspace", delete(api::clean))
         .route("/stats", get(api::stats))
+        .route("/quota", get(api::quota))
         .route("/agents", get(api::agents))
         .route("/config", get(api::get_config).put(api::put_config))
         .route("/doctor", get(api::doctor))

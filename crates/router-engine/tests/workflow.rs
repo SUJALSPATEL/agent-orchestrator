@@ -615,3 +615,55 @@ async fn only_the_author_of_the_latest_change_gets_the_short_prompt() {
     let steps = world.store.steps(run.id).await.unwrap();
     assert_eq!(steps[1].prompt_bytes, Some(short.len() as u32));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continued_session_and_a_refusal_are_recorded_for_what_they_are() {
+    let world = World::new().await;
+    // The second session continues the first and states the total of both.
+    let agent = Arc::new(Scripted {
+        cost: Cost::Estimated { usd: 1.0 },
+        adjust: |report, call| {
+            report.version = Some("9.9".into());
+            report.retries = Some(2);
+            report.usage.input_tokens = Some(if call == 0 { 100 } else { 150 });
+            if call == 1 {
+                report.cumulative = true;
+                report.cost = Cost::Estimated { usd: 1.25 };
+            }
+        },
+        ..scripted(|task, call| {
+            write(task, if call == 0 { "bad\n" } else { "good\n" });
+            Ok("done".into())
+        })
+    });
+    let engine = world.engine(vec![agent], "");
+    let run = world.run(&engine, world.request("Add pagination")).await;
+    assert_eq!(run.state, RunState::AwaitingFinalApproval);
+    let steps = world.store.steps(run.id).await.unwrap();
+    let used: Vec<_> = steps.iter().map(|s| s.usage.input_tokens).collect();
+    assert_eq!(used, [Some(100), Some(50)]);
+    assert_eq!(world.store.spent(run.id).await.unwrap().usd(), 1.25);
+    let last = &steps[1];
+    assert_eq!(last.agent_version.as_deref(), Some("9.9"));
+    assert!(last.ended_at.is_some() && last.retries == Some(2));
+    assert_eq!(last.fate.checks.as_deref(), Some("fixed"));
+    assert_eq!(last.fate.accepted, None, "nobody has decided yet");
+    decide(&engine, run.id, Choice::Approve).await;
+    let fate = world.store.steps(run.id).await.unwrap()[1].fate.clone();
+    assert_eq!((fate.accepted, fate.integrated), (Some(true), Some(true)));
+
+    // Being refused is no judgement of the work, and leaves no author behind.
+    let refused = scripted(|_, _| Err(AgentError::RateLimited("come back later".into())));
+    let other = Arc::new(capable());
+    let engine = world.engine(vec![Arc::new(refused), other.clone()], "");
+    let run = world.run(&engine, world.request("Add sorting")).await;
+    let steps = world.store.steps(run.id).await.unwrap();
+    assert_eq!(steps[0].error_kind.as_deref(), Some("rate_limit"));
+    assert_eq!((steps.len(), run.authors.len()), (1, 0));
+    // The other agent uses the same account, so it would be refused as well.
+    assert_eq!(other.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(run.state, RunState::NeedsAttention);
+    let quota = world.store.quota().await.unwrap();
+    let limited: Vec<_> = quota.iter().map(|o| o.limited).collect();
+    assert_eq!(limited, [true], "{quota:?}");
+}

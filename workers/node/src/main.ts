@@ -26,6 +26,10 @@ const peer = new Peer(process.stdin, process.stdout, {
     };
   },
 
+  async "agent/quota"(params: { agent?: string; options?: Record<string, unknown> }) {
+    return lookup(params.agent).quota(params.options ?? {});
+  },
+
   async "agent/run"(params: RunParams) {
     if (current) throw new Error("this worker is already running an agent");
     const abort = new AbortController();

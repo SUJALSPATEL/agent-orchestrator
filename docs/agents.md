@@ -85,6 +85,30 @@ Freebuff has no documented programmatic interface, so it is not automated. The r
 brief and pauses. Do the work in the given worktree with any tool, then `router resume`. The
 result is tested and reviewed like any other.
 
+## Subscription limits
+
+`router quota` shows how much of an account's limits is used up, in the provider's own
+percentages. They cover everything that uses the account, so they are stored apart from
+sessions, and no session is said to have used a part of them.
+
+- **Codex** is asked through the documented `codex app-server` interface. That starts no
+  session. It happens when a run starts and the last answer is over ten minutes old.
+  Verified with the real product (Codex 0.172.0).
+- **Claude** has no stable interface for asking. Limits are recorded when a session reports
+  them (`rate_limit_event`), and when Claude Code passes them to a status line. To use that,
+  set `router quota record` as `statusLine` command in Claude Code, or have your own status
+  line script pipe its input there too. Only accounts with a plan report them. An experimental
+  method of the SDK is not used, nor are private web addresses.
+
+An agent whose limit is used up is not chosen until it resets, unless you name it. From 70%
+on it loses a point per percent, which outweighs a preference from about 90% on. A number that is not known, or whose window has been reset since,
+changes nothing: neither unused allowance nor a coming reset makes an agent preferred.
+
+For every session the ledger keeps agent and version, model, role, times, tokens, cost,
+repeated requests, the kind of error, and separately whether the checks passed, what the
+reviewer found, whether you accepted it and whether it was integrated: `router inspect RUN
+--json`. Claude's cost is the estimate of its SDK at API prices, also with a subscription.
+
 ## Your own worker
 
 A program in any language can be an agent by speaking the

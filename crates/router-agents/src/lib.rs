@@ -22,7 +22,7 @@ use router_core::{
     Capabilities, Cost, Role, Usage,
     permission::{Action, Decision, PermissionPolicy},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
 use thiserror::Error;
 use tokio::sync::mpsc::UnboundedSender;
@@ -38,6 +38,12 @@ pub trait CodingAgent: Send + Sync {
     /// Carries out one task. Implementations must stop promptly once
     /// `context.cancel` fires, and must report usage even when they fail.
     async fn run(&self, task: &AgentTask, context: &AgentContext) -> AgentReport;
+
+    /// Asks for the limits of the account, without starting a session. `None`
+    /// if the agent has no way to tell.
+    async fn quota(&self) -> Option<QuotaReport> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -105,8 +111,37 @@ impl AgentTask {
 pub enum AgentEvent {
     Text(String),
     Thought(String),
-    Tool { name: String, detail: String },
-    Permission { action: Action, decision: Decision },
+    Tool {
+        name: String,
+        detail: String,
+    },
+    Permission {
+        action: Action,
+        decision: Decision,
+    },
+    /// How much of the account's limits is used up.
+    Quota(Vec<QuotaWindow>),
+}
+
+/// One limit of a whole account, as its provider states it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaWindow {
+    pub window: String,
+    #[serde(default)]
+    pub used_percent: Option<f64>,
+    #[serde(default)]
+    pub limited: bool,
+    /// Seconds since 1970.
+    #[serde(default)]
+    pub resets_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct QuotaReport {
+    pub windows: Vec<QuotaWindow>,
+    /// Where it is from, or why there is nothing.
+    pub detail: String,
 }
 
 #[derive(Clone)]
@@ -146,6 +181,9 @@ pub enum AgentError {
     Unavailable(String),
     #[error("not authenticated: {0}")]
     Auth(String),
+    /// The account may not be used further for now.
+    #[error("the usage limit was reached: {0}")]
+    RateLimited(String),
     #[error("{0}")]
     Failed(String),
     #[error("communication with the agent failed: {0}")]
@@ -154,6 +192,21 @@ pub enum AgentError {
     Budget,
     #[error("cancelled")]
     Cancelled,
+}
+
+impl AgentError {
+    /// One word for statistics.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Unavailable(_) => "unavailable",
+            Self::Auth(_) => "auth",
+            Self::RateLimited(_) => "rate_limit",
+            Self::Failed(_) => "failed",
+            Self::Protocol(_) => "protocol",
+            Self::Budget => "budget",
+            Self::Cancelled => "cancelled",
+        }
+    }
 }
 
 /// The result of a task together with what it consumed.
@@ -165,6 +218,14 @@ pub struct AgentReport {
     pub model: Option<String>,
     pub usage: Usage,
     pub cost: Cost,
+    /// Usage and cost include earlier runs of the session that was resumed.
+    pub cumulative: bool,
+    /// Use is charged and not covered by a subscription.
+    pub pays_per_use: bool,
+    /// Version of the agent's program.
+    pub version: Option<String>,
+    /// Requests that had to be repeated, if known.
+    pub retries: Option<u32>,
     /// Set when the work was handed to a person instead.
     pub handoff: Option<PathBuf>,
 }
@@ -177,6 +238,10 @@ impl AgentReport {
             model: None,
             usage: Usage::default(),
             cost: Cost::Unknown,
+            cumulative: false,
+            pays_per_use: false,
+            version: None,
+            retries: None,
             handoff: None,
         }
     }

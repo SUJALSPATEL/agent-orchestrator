@@ -3,6 +3,7 @@
 
 use crate::{
     AgentContext, AgentError, AgentEvent, AgentReport, AgentTask, Auth, CodingAgent, Probe,
+    QuotaReport, QuotaWindow,
     acp::{after, plain_path},
     rpc::{Handler, Peer, RpcError},
 };
@@ -52,6 +53,8 @@ struct Offer {
     authenticated: Option<bool>,
     #[serde(default)]
     detail: String,
+    #[serde(default)]
+    billing: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -65,6 +68,8 @@ struct RunReply {
     usage: WireUsage,
     /// The agent's own estimate, never a billing statement.
     estimated_cost_usd: Option<f64>,
+    cumulative: bool,
+    retries: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -157,15 +162,19 @@ impl WorkerAgent {
             output_tokens: reply.usage.output_tokens,
             cached_tokens: reply.usage.cached_tokens,
         };
+        report.cumulative = reply.cumulative;
+        report.retries = reply.retries;
         if let Some(usd) = reply.estimated_cost_usd {
             report.cost = Cost::Estimated { usd };
         }
         match reply.error {
+            None if context.cancel.is_cancelled() => Err(AgentError::Cancelled),
             None => Ok(reply.text),
             Some(e) => Err(match e.kind.as_str() {
                 "auth" => AgentError::Auth(e.message),
                 "budget" => AgentError::Budget,
                 "cancelled" => AgentError::Cancelled,
+                "rate_limit" => AgentError::RateLimited(e.message),
                 "unavailable" => AgentError::Unavailable(e.message),
                 _ => AgentError::Failed(e.message),
             }),
@@ -205,7 +214,9 @@ impl CodingAgent for WorkerAgent {
             () = context.cancel.cancelled() => return report,
         };
         report.result = match connected {
-            Ok((mut peer, _)) => {
+            Ok((mut peer, offer)) => {
+                report.version = offer.version;
+                report.pays_per_use = offer.billing.as_deref() == Some("api");
                 let result = tokio::select! {
                     result = self.converse(&mut peer, task, context, &mut report) => result,
                     () = after(context, Duration::from_secs(12)) => Err(AgentError::Cancelled),
@@ -216,6 +227,15 @@ impl CodingAgent for WorkerAgent {
             Err(e) => Err(e),
         };
         report
+    }
+
+    async fn quota(&self) -> Option<QuotaReport> {
+        let (mut peer, _) = self.connect(std::env::temp_dir()).await.ok()?;
+        let params = json!({"agent": self.agent, "options": self.options});
+        // A worker that does not know the question has no answer either.
+        let reply = peer.call_within(HANDSHAKE, "agent/quota", params).await;
+        peer.stop().await;
+        serde_json::from_value(reply.ok()?).ok()
     }
 }
 
@@ -242,6 +262,9 @@ enum WireEvent {
         #[serde(default)]
         detail: String,
     },
+    Quota {
+        windows: Vec<QuotaWindow>,
+    },
 }
 
 #[async_trait]
@@ -257,6 +280,7 @@ impl Handler for Turn<'_> {
             Ok(WireEvent::Tool { name, detail }) => {
                 self.context.emit(AgentEvent::Tool { name, detail })
             }
+            Ok(WireEvent::Quota { windows }) => self.context.emit(AgentEvent::Quota(windows)),
             Err(error) => tracing::debug!(%error, "ignoring an unknown worker event"),
         }
     }

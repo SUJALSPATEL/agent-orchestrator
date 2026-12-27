@@ -119,7 +119,7 @@ fn build(id: &str, agent: &AgentConfig, config: &Config, setup: &Setup) -> Arc<d
             let max_turns = number("max_turns");
             Arc::new(ModelAgent {
                 provider,
-                pricing: config.pricing.get(&model).copied(),
+                pricing: config.pricing.clone(),
                 model,
                 max_turns: max_turns.and_then(|n| u32::try_from(n).ok()).unwrap_or(80),
                 has_tools: settings.is_some_and(|s| s.tools),

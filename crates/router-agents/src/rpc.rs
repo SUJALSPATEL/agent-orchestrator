@@ -193,7 +193,7 @@ impl Peer {
     /// Calls a method and serves the child's own messages until it answers.
     ///
     /// On cancellation the `on_cancel` notification is sent and the child gets
-    /// a moment to finish; its answer, if any, is discarded.
+    /// a moment to finish. An answer still counts: it says what was used.
     pub async fn call(
         &mut self,
         method: &str,
@@ -243,10 +243,8 @@ impl Peer {
                 }
                 (Some(method), None) => handler.notification(method, params),
                 (None, Some(reply_id)) if reply_id.as_u64() == Some(id) => {
-                    if deadline.is_some() {
-                        return Err(CallError::Cancelled);
-                    }
                     return match message.get_mut("error").filter(|e| !e.is_null()) {
+                        Some(_) if deadline.is_some() => Err(CallError::Cancelled),
                         Some(error) => Err(CallError::Remote(RpcError {
                             code: error["code"].as_i64().unwrap_or(0),
                             message: remote_message(error),

@@ -34,6 +34,7 @@ Result: `{protocolVersion, worker: {name, version}, agents: [offer]}`, where an 
 | `version` | Version of the underlying tool, or `null` |
 | `authenticated` | `true`, `false`, or `null` if unknown |
 | `detail` | One sentence for the user: what was found, or how to fix it |
+| `billing` | Optional. `"api"` if use is charged, `"subscription"` if it is covered |
 
 The host disconnects if `protocolVersion` differs from its own.
 
@@ -55,25 +56,35 @@ Result:
 | Field | Meaning |
 |---|---|
 | `text` | Final answer |
-| `error` | Absent on success, otherwise `{kind, message}`; kinds are `auth`, `budget`, `cancelled`, `unavailable`, `failed` |
+| `error` | Absent on success, otherwise `{kind, message}`; kinds are `auth`, `budget`, `cancelled`, `unavailable`, `rate_limit` (the account may not be used further for now), `failed` |
 | `sessionId`, `model` | If known |
 | `usage` | `{inputTokens, outputTokens, cachedTokens}`; leave out what is unknown, never send a guess. `cachedTokens` is a part of `inputTokens` |
 | `estimatedCostUsd` | The agent's own estimate, if it has one |
+| `cumulative` | `true` if usage and cost include earlier runs of the resumed session. The host takes off what it has recorded for them |
+| `retries` | Requests that had to be repeated, if known |
 
 An agent failure is a result with `error`, so that usage is still reported. JSON-RPC
 errors are for protocol problems.
 
+### `agent/quota` (request, optional)
+
+Parameters `agent` and `options`. Result: `{windows, detail}`, with the limits of the whole
+account as far as they can be read without starting a session, and a sentence on where they
+are from or why there are none. A window is `{window, usedPercent, limited, resetsAt}`: a name
+such as `five_hour` or `seven_day`, percent of the provider's own unit, whether requests are
+refused, and seconds since 1970. Workers that do not know this method are not asked again.
+
 ### `agent/cancel` (notification)
 
-Stop the current run and answer `agent/run` promptly. The process is ended after a few
+Stop the current run and answer `agent/run` promptly, with the usage so far. The process is ended after a few
 seconds.
 
 ## Worker to host
 
 ### `agent/event` (notification)
 
-`{type: "session", id}`, `{type: "text", text}`, `{type: "thought", text}` or
-`{type: "tool", name, detail}`. Text may arrive in fragments.
+`{type: "session", id}`, `{type: "text", text}`, `{type: "thought", text}`,
+`{type: "tool", name, detail}` or `{type: "quota", windows}`. Text may arrive in fragments.
 
 ### `permission/request` (request)
 

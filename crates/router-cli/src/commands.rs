@@ -1,7 +1,7 @@
 //! What each command does, in terms of engine operations.
 
-use crate::{Cli, Command, ConfigAction, RunArgs, follow::Follower, render, setup};
-use router_core::{RunRecord, RunState, config::History, run::RunRequest};
+use crate::{Cli, Command, ConfigAction, QuotaAction, RunArgs, follow::Follower, render, setup};
+use router_core::{RunRecord, RunState, config::History, quota::Observation, run::RunRequest};
 use router_engine::{App, Choice, Engine, Execution, Paths, doctor::Status};
 use router_store::RunView;
 use serde::Serialize;
@@ -37,7 +37,7 @@ pub async fn execute(cli: Cli) -> Outcome {
         json: cli.json,
     };
     match cli.command {
-        Command::Run(args) => s.run(args).await,
+        Command::Run(args) => Box::pin(s.run(args)).await,
         Command::Runs { limit } => s.runs(limit).await,
         Command::Inspect { run } => s.inspect(&run).await,
         Command::Logs { run, follow } => s.logs(&run, follow).await,
@@ -45,7 +45,7 @@ pub async fn execute(cli: Cli) -> Outcome {
         Command::Resume { run } => {
             let (run, engine) = s.find(&run).await?;
             let execution = engine.resume(run.id).await?;
-            s.drive(&engine, execution, s.interactive(false)).await
+            Box::pin(s.drive(&engine, execution, s.interactive(false))).await
         }
         Command::Cancel { run } => {
             let (run, engine) = s.find(&run).await?;
@@ -72,11 +72,13 @@ pub async fn execute(cli: Cli) -> Outcome {
             } else {
                 Choice::Approve
             };
-            s.decide(&run, choice).await
+            Box::pin(s.decide(&run, choice)).await
         }
-        Command::Reject { run, comment } => s.decide(&run, Choice::Reject { comment }).await,
+        Command::Reject { run, comment } => {
+            Box::pin(s.decide(&run, Choice::Reject { comment })).await
+        }
         Command::Revise { run, comment } => {
-            s.decide(&run, Choice::RequestChanges { comment }).await
+            Box::pin(s.decide(&run, Choice::RequestChanges { comment })).await
         }
         Command::Clean { run, force } => s.clean(run, force).await,
         Command::Prune {
@@ -101,6 +103,10 @@ pub async fn execute(cli: Cli) -> Outcome {
             let stats = s.app.store.stats().await?;
             s.show(&stats, || render::stats(&stats))
         }
+        Command::Quota { action: None } => s.quota().await,
+        Command::Quota {
+            action: Some(QuotaAction::Record),
+        } => s.record_quota().await,
         Command::Init { enable, project } => {
             if project {
                 setup::project(&s.app, &s.directory).await?;
@@ -191,8 +197,7 @@ impl Session {
                 execution.run.request.profile
             );
         }
-        self.drive(&engine, execution, self.interactive(args.no_input))
-            .await
+        Box::pin(self.drive(&engine, execution, self.interactive(args.no_input))).await
     }
 
     /// Drives a run while showing its events, asking at approval gates.
@@ -364,9 +369,7 @@ impl Session {
             Choice::Reject { .. } | Choice::RequestChanges { .. }
         );
         let execution = engine.decide(run.id, choice).await?;
-        let code = self
-            .drive(&engine, execution, self.interactive(false))
-            .await?;
+        let code = Box::pin(self.drive(&engine, execution, self.interactive(false))).await?;
         // Approved, but not integrated: scripts have to be able to tell.
         let now = self.app.store.get_run(run.id).await?.run.state;
         Ok(if approving && now == RunState::AwaitingFinalApproval {
@@ -537,6 +540,25 @@ impl Session {
         Ok(ExitCode::SUCCESS)
     }
 
+    async fn quota(&self) -> Outcome {
+        let engine = self.app.engine(&self.directory).await?;
+        let details = engine.refresh_quota(chrono::TimeDelta::zero()).await?;
+        let known = self.app.store.quota().await?;
+        let value = serde_json::json!({"windows": known, "details": details});
+        self.show(&value, || render::quota(&known, &details))
+    }
+
+    async fn record_quota(&self) -> Outcome {
+        let mut text = String::new();
+        std::io::stdin().read_to_string(&mut text)?;
+        let seen = status_line_quota(&text, chrono::Utc::now())?;
+        for observation in &seen {
+            self.app.store.save_quota(observation).await?;
+        }
+        println!("{}", render::quota_line(&seen));
+        Ok(ExitCode::SUCCESS)
+    }
+
     async fn agents(&self) -> Outcome {
         let config = self.app.config(Some(&self.directory)).await?.config;
         let registry = self.app.registry(&config);
@@ -682,5 +704,46 @@ async fn stop_on_ctrl_c(cancel: CancellationToken) {
     cancel.cancel();
     if tokio::signal::ctrl_c().await.is_ok() {
         std::process::exit(i32::from(CANCELLED));
+    }
+}
+
+/// Reads the documented `rate_limits` of the JSON that Claude Code passes to a
+/// status line. They are absent before the first reply and without a plan.
+fn status_line_quota(
+    text: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<Observation>, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(text)?;
+    let windows = ["five_hour", "seven_day"].into_iter().filter_map(|name| {
+        let window = value.get("rate_limits")?.get(name)?;
+        let used = window.get("used_percentage")?.as_f64()?;
+        let resets_at = window.get("resets_at").and_then(|v| v.as_i64());
+        Some(Observation {
+            account: "claude".into(),
+            window: name.into(),
+            used_percent: Some(used),
+            limited: used >= 100.0,
+            resets_at: resets_at.and_then(|s| chrono::DateTime::from_timestamp(s, 0)),
+            observed_at: now,
+            source: "status line".into(),
+        })
+    });
+    Ok(windows.collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_status_line_tells_the_limits_if_there_are_any() {
+        let text = r#"{"model": {"id": "m"}, "rate_limits": {"five_hour": {"used_percentage": 23.5, "resets_at": 1738425600}}}"#;
+        let seen = status_line_quota(text, chrono::Utc::now()).unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].used_percent, Some(23.5));
+        assert_eq!(seen[0].resets_at.unwrap().timestamp(), 1738425600);
+        let none = status_line_quota("{}", chrono::Utc::now()).unwrap();
+        assert!(none.is_empty());
+        assert!(status_line_quota("no", chrono::Utc::now()).is_err());
     }
 }

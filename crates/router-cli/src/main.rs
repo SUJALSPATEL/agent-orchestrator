@@ -100,6 +100,11 @@ enum Command {
     Providers,
     /// Summarise cost, reliability and acceptance
     Stats,
+    /// Show how much of your subscriptions' limits is used up
+    Quota {
+        #[command(subcommand)]
+        action: Option<QuotaAction>,
+    },
     /// Create a configuration
     Init {
         /// Agents to enable without asking, separated by commas
@@ -122,6 +127,13 @@ enum Command {
         #[arg(long)]
         port: Option<u16>,
     },
+}
+
+#[derive(Subcommand)]
+enum QuotaAction {
+    /// Store the limits that Claude Code gives to its status line, from
+    /// standard input, and print a short status line
+    Record,
 }
 
 #[derive(Args)]

@@ -257,7 +257,7 @@ fn model_agent(replies: Vec<ChatResponse>) -> (ModelAgent, Arc<Script>) {
     let agent = ModelAgent {
         provider: Ok(script.clone()),
         model: "m".into(),
-        pricing: Some(pricing),
+        pricing: [("m".to_string(), pricing)].into(),
         max_turns: 20,
         has_tools: true,
         context_tokens: 100_000,
