@@ -29,16 +29,79 @@ pub struct Candidate {
     pub quota: Option<Pressure>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct History {
     /// Pieces of work of which it is known whether they held up.
     pub samples: u32,
     pub successes: u32,
-    /// Set if these are only the ones of this kind.
+    /// What they have in common with the task, such as `bugfix`.
+    pub basis: String,
+}
+
+/// One piece of work and what became of it.
+#[derive(Debug, Clone)]
+pub struct Sample {
+    pub good: bool,
     pub kind: Option<TaskKind>,
+    pub complexity: Option<Level>,
+    pub same_repository: bool,
 }
 
 impl History {
+    /// From the most similar work of which there is enough.
+    pub fn similar(samples: &[Sample], kind: TaskKind, complexity: Level) -> Self {
+        type Filter<'a> = (String, Box<dyn Fn(&Sample) -> bool + 'a>);
+        let same_kind = move |s: &Sample| s.kind == Some(kind);
+        let filters: [Filter<'_>; 4] = [
+            (
+                format!("{kind} in this repository"),
+                Box::new(move |s| same_kind(s) && s.same_repository),
+            ),
+            (
+                format!("{complexity} complexity {kind}"),
+                Box::new(move |s| same_kind(s) && s.complexity == Some(complexity)),
+            ),
+            (kind.to_string(), Box::new(same_kind)),
+            ("task".into(), Box::new(|_| true)),
+        ];
+        let mut found = Self::default();
+        for (basis, filter) in filters {
+            let chosen: Vec<_> = samples.iter().filter(|s| filter(s)).collect();
+            found = Self {
+                samples: chosen.len() as u32,
+                successes: chosen.iter().filter(|s| s.good).count() as u32,
+                basis,
+            };
+            if found.samples >= MIN_SAMPLES {
+                break;
+            }
+        }
+        found
+    }
+
+    /// Success rates that these results are compatible with (80% Wilson
+    /// interval). Wide as long as there are few.
+    fn range(&self) -> (f64, f64) {
+        if self.samples == 0 {
+            return (0.0, 1.0);
+        }
+        const Z: f64 = 1.2816;
+        let n = f64::from(self.samples);
+        let rate = f64::from(self.successes) / n;
+        let middle = rate + Z * Z / (2.0 * n);
+        let spread = Z * (rate * (1.0 - rate) / n + Z * Z / (4.0 * n * n)).sqrt();
+        let scale = 1.0 + Z * Z / n;
+        ((middle - spread) / scale, (middle + spread) / scale)
+    }
+
+    fn is_reliable(&self) -> bool {
+        self.samples >= MIN_SAMPLES && self.range().0 >= 0.6
+    }
+
+    fn is_unreliable(&self) -> bool {
+        self.samples >= MIN_SAMPLES && self.range().1 < 0.5
+    }
+
     /// Points for the score. Two imaginary successes and failures keep a short
     /// lucky or unlucky series from counting as much as a long record.
     fn points(&self) -> Option<f64> {
@@ -176,6 +239,22 @@ impl Query<'_> {
         candidate.unavailable.clone()
     }
 
+    fn reliable_and_cheaper(&self, agent: &str) -> Option<&str> {
+        let tier = self.config.agents[agent].cost_tier;
+        let usable = |id: &str| {
+            !self.profile.avoid.iter().any(|a| a == id)
+                && self.blocker(id).is_none()
+                && self.used_up(id).is_none()
+                && !(self.role == Role::Reviewer && self.authors.iter().any(|a| a == id))
+        };
+        self.candidates
+            .iter()
+            .find(|(id, c)| {
+                self.config.agents[*id].cost_tier < tier && c.history.is_reliable() && usable(id)
+            })
+            .map(|(id, _)| id.as_str())
+    }
+
     /// Not applied to an agent that the user names, who may know better.
     fn used_up(&self, agent: &str) -> Option<String> {
         let p = self.candidates.get(agent)?.quota.as_ref()?;
@@ -210,11 +289,19 @@ impl Query<'_> {
         };
 
         let preferred = self.profile.roles.get(&self.role);
+        let h = &candidate.history;
         if let Some(rank) = preferred.and_then(|list| list.iter().position(|a| a == agent)) {
-            add(
-                20.0 - rank as f64 * 3.0,
-                format!("preferred for {} (#{})", self.role, rank + 1),
-            );
+            if h.is_unreliable() {
+                add(
+                    -1.0,
+                    "preferred, but its work mostly did not hold up".into(),
+                );
+            } else {
+                add(
+                    20.0 - rank as f64 * 3.0,
+                    format!("preferred for {} (#{})", self.role, rank + 1),
+                );
+            }
         }
 
         // Harder work and thinking roles benefit more from a stronger agent.
@@ -262,11 +349,22 @@ impl Query<'_> {
             );
         }
 
-        let h = candidate.history;
+        // What is easy and has worked does not need the most expensive agent.
+        let easy = self.assessment.complexity < Level::High && self.assessment.risk < Level::High;
+        if config.cost_tier == CostTier::High
+            && easy
+            && !self.escalating
+            && let Some(cheaper) = self.reliable_and_cheaper(agent)
+        {
+            add(
+                -10.0,
+                format!("{cheaper} costs less and is reliable for this"),
+            );
+        }
+
         match h.points() {
             Some(points) => {
-                let kind = h.kind.map_or("task".into(), |k| k.to_string());
-                let text = format!("{} of {} {kind} steps held up", h.successes, h.samples);
+                let text = format!("{} of {} {} steps held up", h.successes, h.samples, h.basis);
                 add(points, text);
             }
             // An agent without a record is not worse than the others because
@@ -438,7 +536,7 @@ mod tests {
             f.candidates.get_mut(&before).unwrap().history = History {
                 samples,
                 successes: 0,
-                kind: None,
+                basis: "task".into(),
             };
         };
         set(&mut f, MIN_SAMPLES - 1);
@@ -463,7 +561,7 @@ mod tests {
                 c.history = History {
                     samples: 50,
                     successes: 45,
-                    kind: None,
+                    basis: "task".into(),
                 };
             }
         }
@@ -471,9 +569,72 @@ mod tests {
         f.candidates.get_mut(&first).unwrap().history = History {
             samples: 6,
             successes: 1,
-            kind: Some(TaskKind::Feature),
+            basis: "feature".into(),
         };
         assert_ne!(chosen(&f), first, "until its own results speak against it");
+    }
+
+    fn record(successes: u32, samples: u32) -> History {
+        History {
+            samples,
+            successes,
+            basis: "feature".into(),
+        }
+    }
+
+    #[test]
+    fn a_preference_does_not_survive_bad_results() {
+        let mut f = fixture("Add pagination");
+        let chosen = |f: &Fixture| {
+            route(&f.query("balanced", Role::Implementer))
+                .unwrap()
+                .agent
+        };
+        f.candidates.get_mut("codex").unwrap().history = record(2, 5);
+        assert_eq!(chosen(&f), "codex", "too few to say");
+        f.candidates.get_mut("codex").unwrap().history = record(3, 14);
+        assert_ne!(chosen(&f), "codex");
+    }
+
+    #[test]
+    fn easy_work_goes_to_a_cheaper_agent_that_is_known_to_do_it_well() {
+        let mut f = fixture("Refactor the cart, the orders and the invoices");
+        f.assessment.complexity = Level::Medium;
+        f.assessment.risk = Level::Low;
+        f.config.agents.get_mut("claude").unwrap().cost_tier = CostTier::High;
+        let points = |f: &Fixture| f.query("critical", Role::Implementer).score("claude").0;
+        let before = points(&f);
+        f.candidates.get_mut("cheap").unwrap().history = record(4, 5);
+        assert!(points(&f) > before - 9.0, "four of five may be luck");
+        f.candidates.get_mut("cheap").unwrap().history = record(18, 20);
+        assert!(points(&f) < before - 5.0);
+        f.assessment.risk = Level::High;
+        let q = f.query("critical", Role::Implementer);
+        assert!(
+            q.score("claude")
+                .1
+                .iter()
+                .all(|r| !r.contains("costs less"))
+        );
+    }
+
+    #[test]
+    fn the_most_similar_results_count_if_there_are_enough() {
+        let sample = |good, kind, same_repository| Sample {
+            good,
+            kind: Some(kind),
+            complexity: Some(Level::Low),
+            same_repository,
+        };
+        let mut all = vec![sample(false, TaskKind::Docs, true); 9];
+        all.extend(vec![sample(true, TaskKind::Bugfix, true); 4]);
+        let of = |all: &[Sample]| History::similar(all, TaskKind::Bugfix, Level::High);
+        assert_eq!((of(&all).samples, of(&all).basis.as_str()), (13, "task"));
+        all.push(sample(true, TaskKind::Bugfix, false));
+        assert_eq!((of(&all).successes, of(&all).basis.as_str()), (5, "bugfix"));
+        all.push(sample(false, TaskKind::Bugfix, true));
+        assert_eq!(of(&all).basis, "bugfix in this repository");
+        assert_eq!((of(&all).samples, of(&all).successes), (5, 4));
     }
 
     #[test]

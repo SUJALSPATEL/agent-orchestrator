@@ -12,7 +12,7 @@ use router_core::{
     config::{Adapter, Profile},
     handoff::Plan,
     quota::{self, Observation},
-    routing::{self, Candidate, Query, RoutingError},
+    routing::{self, Candidate, History, Query, RoutingError},
 };
 use router_store::{Fate, StepRecord, StepStatus};
 use router_workspace::verify;
@@ -173,11 +173,21 @@ impl Driver<'_> {
             }
         }
         let quota = self.engine.store.quota().await?;
-        let history = self
-            .engine
-            .store
-            .history(role, self.assessment().kind)
-            .await?;
+        let models = self.engine.config.agents.iter();
+        let models = models.filter_map(|(id, a)| {
+            let asked = self.run.request.model.clone().or_else(|| a.model.clone());
+            Some((id.clone(), asked?))
+        });
+        let repo = &self.run.request.repo;
+        let models = models.collect();
+        let history = self.engine.store.history(role, repo, &models).await?;
+        let assessment = self.assessment();
+        // Someone else than whoever could not solve it.
+        let mut excluded = failed.to_vec();
+        if escalating {
+            let last = self.engine.store.last_writing_step(self.run.id).await?;
+            excluded.extend(last.map(|step| step.agent));
+        }
         let today = self.engine.store.sessions_today().await?;
         let used_up = |id: &String| {
             let limit = self.engine.config.agents[id].max_sessions_per_day?;
@@ -193,7 +203,9 @@ impl Driver<'_> {
                         unavailable: (!probe.available)
                             .then(|| probe.detail.clone())
                             .or_else(|| used_up(id)),
-                        history: history.get(id).copied().unwrap_or_default(),
+                        history: history.get(id).map_or_else(Default::default, |samples| {
+                            History::similar(samples, assessment.kind, assessment.complexity)
+                        }),
                         quota: self.engine.config.agents[id].adapter.account().and_then(
                             |account| {
                                 let model = self.engine.config.agents[id].model.as_deref();
@@ -204,7 +216,6 @@ impl Driver<'_> {
                     Some((id.clone(), candidate))
                 })
                 .collect();
-        let assessment = self.assessment();
         Ok(routing::route(&Query {
             config: &self.engine.config,
             profile,
@@ -213,7 +224,7 @@ impl Driver<'_> {
             candidates: &candidates,
             explicit: self.run.request.agent_for(role),
             escalating,
-            exclude: failed,
+            exclude: &excluded,
             authors: &self.run.authors,
         }))
     }

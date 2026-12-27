@@ -2,11 +2,7 @@
 //! together, and steps without a price are counted instead of guessed.
 
 use crate::{Result, Store};
-use router_core::{
-    Estimate, Level, Role, TaskKind,
-    budget::Spent,
-    routing::{History, MIN_SAMPLES},
-};
+use router_core::{Estimate, Level, Role, TaskKind, budget::Spent, routing::Sample};
 use serde::Serialize;
 use sqlx::{AssertSqlSafe, Row};
 use std::collections::BTreeMap;
@@ -200,42 +196,50 @@ impl Store {
             .collect()
     }
 
-    /// Recent results per agent in a role, as input to routing: those for this
-    /// kind of task if there are enough, and otherwise all of them.
+    /// Recent results per agent in a role, as input to routing.
     ///
     /// Finishing is not enough to count as a success. Work that nothing is
-    /// known about does not count at all.
-    pub async fn history(&self, role: Role, kind: TaskKind) -> Result<BTreeMap<String, History>> {
+    /// known about does not count at all, and neither does that of another
+    /// model than the one an agent is set to in `models`.
+    pub async fn history(
+        &self,
+        role: Role,
+        repo: &std::path::Path,
+        models: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, Vec<Sample>>> {
         let sql = format!(
-            "SELECT agent, count(*) AS samples, sum(good) AS successes,
-                sum(same) AS kind_samples, sum(good * same) AS kind_successes
-             FROM (SELECT agent, {GOOD} AS good, coalesce(kind = ?, 0) AS same FROM steps
-                   WHERE role = ? AND {GOOD} IS NOT NULL ORDER BY started_at DESC LIMIT 500)
-             GROUP BY agent"
+            "SELECT s.agent, s.model, s.kind, {GOOD} AS good,
+                json_extract(r.data, '$.assessment.complexity') AS complexity,
+                json_extract(r.data, '$.request.repo') AS repo
+             FROM (SELECT * FROM steps WHERE role = ? AND {GOOD} IS NOT NULL
+                   ORDER BY started_at DESC LIMIT 500) s JOIN runs r ON r.id = s.run_id"
         );
-        sqlx::query(AssertSqlSafe(sql))
-            .bind(kind.as_str())
+        let rows = sqlx::query(AssertSqlSafe(sql))
             .bind(role.as_str())
             .fetch_all(&self.pool)
-            .await?
-            .iter()
-            .map(|row| {
-                let read = |samples: &str, successes: &str, kind| -> Result<History> {
-                    Ok(History {
-                        samples: row.try_get(samples)?,
-                        successes: row.try_get(successes)?,
-                        kind,
-                    })
-                };
-                let same = read("kind_samples", "kind_successes", Some(kind))?;
-                let history = if same.samples >= MIN_SAMPLES {
-                    same
-                } else {
-                    read("samples", "successes", None)?
-                };
-                Ok((row.try_get("agent")?, history))
-            })
-            .collect()
+            .await?;
+        let repo = repo.to_string_lossy();
+        let mut found: BTreeMap<String, Vec<Sample>> = BTreeMap::new();
+        for row in &rows {
+            let agent: String = row.try_get("agent")?;
+            let model: Option<String> = row.try_get("model")?;
+            // Providers add dates and the like to the name that was asked for.
+            let other = models
+                .get(&agent)
+                .zip(model)
+                .is_some_and(|(now, then)| !then.contains(now.as_str()));
+            if other {
+                continue;
+            }
+            let word = |name: &str| row.try_get::<Option<String>, _>(name);
+            found.entry(agent).or_default().push(Sample {
+                good: row.try_get("good")?,
+                kind: word("kind")?.and_then(|k| k.parse().ok()),
+                complexity: word("complexity")?.and_then(|c| c.parse().ok()),
+                same_repository: word("repo")?.is_some_and(|r| r == repo),
+            });
+        }
+        Ok(found)
     }
 
     /// What completed runs like this one needed.

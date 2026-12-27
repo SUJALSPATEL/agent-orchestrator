@@ -1,6 +1,6 @@
 use router_core::{
-    Cost, EventKind, Role, RunRecord, RunState, TaskKind, Usage, quota::Observation,
-    redact::Redactor, run::RunRequest,
+    Cost, EventKind, Role, RunRecord, RunState, Usage, quota::Observation, redact::Redactor,
+    run::RunRequest,
 };
 use router_store::{Heartbeat, StepRecord, StepStatus, Store, StoreError};
 use uuid::Uuid;
@@ -236,9 +236,11 @@ async fn statistics_keep_reported_estimated_and_unknown_costs_apart() {
 
     // Having finished says nothing about the result; only the failure counts.
     let history = async || {
-        let found = store.history(Role::Implementer, TaskKind::Bugfix).await;
-        let h = found.unwrap()["a"];
-        (h.samples, h.successes)
+        let none = Default::default();
+        let found = store.history(Role::Implementer, "/repo".as_ref(), &none);
+        let all = found.await.unwrap()["a"].clone();
+        assert!(all.iter().all(|s| s.same_repository));
+        (all.len(), all.iter().filter(|s| s.good).count())
     };
     assert_eq!(history().await, (1, 0));
     store.grade_step(steps[0].id, true, "checks").await.unwrap();

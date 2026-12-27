@@ -734,3 +734,22 @@ if (!require("fs").readFileSync("value.txt", "utf8").includes("good")) {
     let (files, _) = engine.diff(&run).await.unwrap();
     assert_eq!(files.len(), 1, "{files:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn escalating_to_the_agent_that_has_already_failed_is_pointless() {
+    let world = World::new().await;
+    world.put("value.txt", "good\n");
+    world.commit("works").await;
+    let agent = Arc::new(scripted(|task, _| {
+        write(task, "bad\n");
+        Ok("done".into())
+    }));
+    let extra = "[profiles.test]\nmax_repairs = 1\nescalation = [\"a\"]\n";
+    let engine = world.engine(vec![agent.clone()], extra);
+    let run = world.run(&engine, world.request("Add pagination")).await;
+    assert_eq!(
+        (run.state, run.escalated),
+        (RunState::NeedsAttention, false)
+    );
+    assert_eq!(agent.calls.load(Ordering::SeqCst), 2);
+}

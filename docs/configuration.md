@@ -162,11 +162,23 @@ are in a sensitive area (such as `auth` or `migrations`) or change often, and wh
 are working checks. It is made without a model, and every reason is shown. The length of the
 description plays no part. `--complexity` and `--risk` replace it with your own judgement.
 
-Among agents that can do the work, preference, strength, price and past results decide.
-A result is good if the checks passed or you accepted the change, and bad if the checks
-failed, or you rejected it or asked for changes; an agent merely saying it is done counts for
-nothing. Results on the same kind of task are used once there are five of them. Until an
-agent has five results, it is assumed to be like the others. `router stats` shows the numbers.
+Among agents that can do the work, preference, strength, price, past results and the use of
+their [subscription](agents.md#subscription-limits) decide. A result is good if the checks
+passed or you accepted the change, and bad if the checks failed, or you rejected it or asked
+for changes. An agent merely saying it is done counts for nothing, nor does a session that
+failed because of a limit, a sign-in or the network.
+
+The most similar results count of which there are at least five: the same kind of task in this
+repository, then the same kind and complexity, the same kind, and finally all in that role.
+Results of another model than the configured one are left out. An agent with fewer results is
+assumed to be like the others. With enough of them,
+
+- a preference in the profile is ignored if the agent's work mostly did not hold up,
+- the most expensive agents lose points for work that is neither complex nor risky, if a
+  cheaper one is known to be reliable for it.
+
+Both use the cautious end of an 80% confidence interval: 4 good ones of 5 are not enough to
+call an agent reliable, 18 of 20 are. `router stats` shows the numbers.
 
 ## History
 
