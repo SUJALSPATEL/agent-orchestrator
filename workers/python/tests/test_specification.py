@@ -17,6 +17,7 @@ FROZEN = {
     ("engineering", 1): "a3fae40c8eb19ad02faed887c684176691f691c3c4fdf110bea293ed6487100d",
     ("history", 1): "b6e3861c0d177cb26f442a1f2218a98a36e5d49aa7dbdbe040388579ef265a6b",
     ("history", 2): "1ca2bff4f7743bf50d4651657e99c5c63f42fdddce453b67c231ce58fec925d1",
+    ("history", 3): "2ec1db8ff4658dcaf95c7c144cdae0a1929a3dc44b81975cfb2be82eed3dad73",
 }
 
 
@@ -40,7 +41,7 @@ def test_suites_are_what_their_current_version_says(name):
 
 
 def test_only_the_corrected_tasks_differ_between_the_versions():
-    first, second = specification.versions(SUITES / "history")
+    first, second, third = specification.versions(SUITES / "history")
     assert first.suite_hash == "f0cf0701c439298c", "as the records of the first results say"
     changed = {t for t in first.fingerprints if first.fingerprints[t] != second.fingerprints[t]}
     assert changed == {"exact_numbers", "json_tokens"}
@@ -49,6 +50,15 @@ def test_only_the_corrected_tasks_differ_between_the_versions():
         assert (new.version == 2) == (new.task in changed)
         # Agents are not told what the reference looks like.
         assert "1.1.0" not in new.prompt and str(new.reference)[:8] not in new.prompt
+    later = {t for t in first.fingerprints if second.fingerprints[t] != third.fingerprints[t]}
+    assert later == {"dashboard_orphan", "cli_through_link", "durable_option", "proxy_edge_cases"}
+    for old, new in zip(second.tasks, third.tasks, strict=True):
+        # Only the tests got better. What agents are told, and where they start, is the same.
+        assert (old.prompt, old.baseline, old.reference) == (
+            new.prompt, new.baseline, new.reference,
+        )  # fmt: skip
+        assert old.hidden_tests.keys() <= new.hidden_tests.keys()
+        assert (new.hidden_tests != old.hidden_tests) == (new.task in later)
 
 
 def test_every_changed_demand_has_a_reason():
@@ -184,7 +194,7 @@ def test_a_snapshot_does_not_contain_what_came_later(tmp_path):
 
 def test_results_belong_to_the_version_they_were_obtained_with(tmp_path, monkeypatch, capsys):
     """Old records say nothing about versions, and stay as they are."""
-    old, new = specification.versions(SUITES / "history")
+    old, new, current = specification.versions(SUITES / "history")
     common = {"router": "r", "router_build": "b", "platform": "p", "started": "s"}
     first = bench.Conditions(suite="history", suite_hash=old.suite_hash, **common)
     later = bench.Conditions(
@@ -208,7 +218,8 @@ def test_results_belong_to_the_version_they_were_obtained_with(tmp_path, monkeyp
     text = bench.report(files)
     assert "history version 1" in text and "history version 2" in text
     assert "version 1 belong to an earlier benchmark" in text and new.note in text
-    assert "version 2 belong" not in text
+    assert "version 2 belong to an earlier benchmark" in text and current.note in text
+    assert "version 3 belong" not in text
     with pytest.raises(ValueError, match="different conditions"):
         bench.report(files, together=True)
 

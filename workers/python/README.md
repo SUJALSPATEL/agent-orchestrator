@@ -113,7 +113,7 @@ To prepare it, with Docker running (Docker Desktop with WSL on Windows):
 
 ```sh
 uv run router-bench image suites/engineering --plan   # is there enough space?
-uv run router-bench image suites/engineering          # downloads about 0.4 GB
+uv run router-bench image suites/engineering          # downloads about 0.3 GB, fills 1.7 GB
 uv run router-bench login codex                       # once; Codex' own sign-in
 uv run router-bench ready suites/engineering direct:codex
 ```
@@ -146,9 +146,10 @@ commits, and the hashes of all start files and hidden tests. Records name the ve
 fingerprint, and the report never adds up different ones. Whoever changes a task raises its
 `version` and that of the suite and runs `router-bench freeze`; stored versions never change.
 
-`history` is at version 2. Version 1 demanded two things that nobody could know, see
-[REQUIREMENTS.md](suites/history/REQUIREMENTS.md). Its results stay as they are: which version
-they belong to is told from the hash in them, and nothing is appended to their files.
+`history` is at version 3. Version 1 demanded two things that nobody could know. Until version
+2, four tasks left out some of what they ask for, and one demanded a certain way of doing it. See
+[REQUIREMENTS.md](suites/history/REQUIREMENTS.md). Earlier results stay as they are, and nothing is
+appended to their files.
 
 ### What is measured
 

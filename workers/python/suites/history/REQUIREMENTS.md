@@ -1,4 +1,8 @@
-# What the hidden tests of `exact_numbers` and `json_tokens` demand
+# What the hidden tests demand
+
+Six of the 13 tasks have been gone through: `exact_numbers` and `json_tokens` for version 2 of
+the suite, `dashboard_orphan`, `cli_through_link`, `durable_option` and `proxy_edge_cases` for
+version 3. The other seven have not.
 
 An agent sees the prompt and the files of the project from before the change. A hidden test
 is fair if one of these two says what it checks. This file goes through every assertion that
@@ -14,6 +18,10 @@ before: agents can read and run them, so they are part of the project's contract
 The changes to the original tests are `amendments` in [suite.toml](suite.toml) and part of
 version 2 of each task. They follow from the project at the base commit, not from what any
 agent has produced.
+
+In version 3, some requirements of the prompts were not tested by the reference commits. Tests
+for them are in `<task>/grading/`. The prompts are unchanged, and nothing was added that they
+do not say.
 
 ## exact_numbers
 
@@ -61,9 +69,57 @@ choice of the implementation.
 Three earlier tests state the behavior that the task changes, and the reference removes them:
 numbers are normalized, `-0` is refused, large integers are refused.
 
+## dashboard_orphan
+
+Base `61e22817^`, file `test/dashboard-cli.test.ts`, one changed test.
+
+| Requirement | Class | Reference commit | Version 2 of the task |
+|---|---|---|---|
+| the process ends when a start gives up | task | **internal**: counts calls of `kill()` on a stand-in, and demands exactly one | a real process has to be gone within 5 seconds, however it is stopped |
+| exit code 1, "did not become ready" | contract | tested | tested, also with the real process |
+| the lock of another dashboard stays | contract | tested | tested |
+
+The old test refused `process.kill(child.pid)`, ending the process group, and a second attempt
+after a grace period. All of them do what the task says.
+
+## cli_through_link
+
+Base `962716d1^`, file `test/cli-entrypoint.test.ts`, one new test.
+
+| Requirement | Class | Reference commit | Version 2 of the task |
+|---|---|---|---|
+| runs through a link to its directory | task | tested | tested |
+| runs through a link to the file, as npm creates it | task | **not tested** | tested. Skipped on Windows without the right to create such links; agents run on Linux |
+| does nothing when it is only imported | task | **not tested** | tested |
+| runs when it is started directly | contract | not tested | tested |
+
+## durable_option
+
+Base `cf52e86f^`, file `test/skimroom.test.ts`, one new test.
+
+| Requirement | Class | Reference commit | Version 2 of the task |
+|---|---|---|---|
+| `{ storage: { durable: { directory } } }` creates a durable store | task | tested | tested |
+| a second instance finds the originals | task | tested | tested |
+| the other options work under `durable` | task | **not tested** | an entry limit, a lifetime and a clock have their effect |
+| passing a store keeps working | task | tested by earlier tests | the very same store is used |
+| the type `SkimroomStorageOptions` is exported | task | **not tested**: vitest ignores types | the compiler accepts it from `src/index.ts` for the new form. Whether it also covers stores is open |
+
+## proxy_edge_cases
+
+Base `06d66f73^`, files `test/proxy-lifecycle.test.ts` and `test/proxy-security.test.ts`.
+
+| Requirement | Class | Reference commit | Version 2 of the task |
+|---|---|---|---|
+| (1) nothing listens after stop, start, stop | task | tested, for a proxy that had not been started | also for one that runs. Whether the start in between succeeds is open |
+| (2) `[::1]` as host | task: "to bind to" | **only that the constructor accepts it** | starting has the same outcome as with `::1`. On Linux the brackets have to go; Windows understands them |
+| (2) `[127.0.0.1]` is rejected in both places | task | tested | tested |
+| (3) empty ports and ports above 65535 | task | tested, except for `[::1]:` | tested, with the limits 65535 and 65536 |
+| (4) the byte count after an aborted upload | task | **not tested** | the record says how many bytes of the body had arrived |
+
 ## How this was checked
 
-With the tests of version 2:
+With the tests of version 2 of `exact_numbers` and `json_tokens`:
 
 | Files | exact_numbers | json_tokens |
 |---|---|---|
@@ -71,3 +127,19 @@ With the tests of version 2:
 | reference | passes | passes |
 | another right solution | passes: examines the results, then refuses | passes: versions 1.0.1 and 2.0.0 |
 | version not raised | | fails |
+
+With those of version 2 of the other four:
+
+| Files | Outcome |
+|---|---|
+| base of each | fails |
+| reference of each | passes |
+| dashboard_orphan: `process.kill(child.pid)`; `kill()` and then `SIGKILL` | pass |
+| cli_through_link: runs when it is imported | fails |
+| durable_option: passes on the directory only; does not export the type | fail |
+| durable_option: the type covers the new form only | passes |
+| proxy_edge_cases: without (1), without (3) for IPv6, without (4) | fail |
+| proxy_edge_cases: accepts `[::1]` and leaves the brackets | passes on Windows, where it works |
+
+Base and reference of all 13 tasks are also checked on Linux, by the job `history` in
+[ci.yml](../../../../.github/workflows/ci.yml).

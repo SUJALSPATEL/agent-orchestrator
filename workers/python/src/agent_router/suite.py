@@ -66,7 +66,8 @@ class Task(BaseModel):
     prompt: str
     category: str = ""
     source: Source | None = None
-    """Without it, `repo`, `grading` and `solution` are directories of the suite."""
+    """Without it, `repo`, `grading` and `solution` are directories of the suite. With it,
+    there may be a `grading` with further tests."""
     check: list[str] = Field(min_length=1)
     """Decides in the end; the agents never learn about it."""
     visible: list[list[str]] = []
@@ -146,7 +147,8 @@ class Material:
         """The hidden tests, as they are used."""
         if self.source:
             self._extract(self.source.commit, target, self.source.tests)
-        else:
+        # For a commit: tests of what the task says and the commit's own tests leave out.
+        if not self.source or (self.folder / "grading").is_dir():
             shutil.copytree(self.folder / "grading", target, dirs_exist_ok=True)
         for change in self.amendments:
             file = target / change.file

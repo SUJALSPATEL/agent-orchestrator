@@ -1,6 +1,6 @@
 description = "Changes that were made to a real project, github.com/SUJALSPATEL/Skimroom"
 # Goes up with every change to a task; see specifications/ and REQUIREMENTS.md.
-version = 2
+version = 3
 # The project's own checks, which the router runs.
 visible = [
     ["node", "node_modules/typescript/bin/tsc", "-p", "tsconfig.json", "--noEmit"],
@@ -31,25 +31,93 @@ dependencies = ["node_modules"]
 
 [[tasks]]
 name = "dashboard_orphan"
+version = 2
 category = "bugfix"
 prompt = "When `skimroom dashboard start` gives up because the background process did not become ready, that process keeps running although nothing tracks it any more. Stop it."
-check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/dashboard-cli.test.ts"]
+check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/dashboard-cli.test.ts", "test/dashboard-orphan.test.ts"]
 [tasks.source]
 repository = "Skimroom"
 commit = "61e2281700e38565f0d2302a0d7c47727467b4aa"
 tests = ["test/dashboard-cli.test.ts"]
 dependencies = ["node_modules"]
 
+[[tasks.amendments]]
+file = "test/dashboard-cli.test.ts"
+basis = "internal"
+reason = "Calling the method kill() of the handle is one way of stopping a process. process.kill() with its number, ending its group, or trying twice are others. A new test starts a real process and looks at whether it still runs."
+old = '''
+    let killed = 0;
+    const fakeChild'''
+new = '''
+    const fakeChild'''
+[[tasks.amendments]]
+file = "test/dashboard-cli.test.ts"
+basis = "internal"
+reason = "Belongs to the previous one. The method stays, so that solutions can call it."
+old = "      kill: () => (killed += 1),"
+new = "      kill: () => true,"
+[[tasks.amendments]]
+file = "test/dashboard-cli.test.ts"
+basis = "internal"
+reason = "Belongs to the previous ones."
+old = '''
+    // The child that never became ready is stopped, not left untracked.
+    expect(killed).toBe(1);'''
+new = ""
+
+[[tasks.criteria]]
+requirement = "When a start gives up, the process that it started ends."
+basis = "task"
+source = "prompt: that process keeps running although nothing tracks it any more. Stop it."
+tests = ["leaves no process behind when a background start gives up"]
+[[tasks.criteria]]
+requirement = "Such a start still ends with 1 and says that the process did not become ready."
+basis = "contract"
+source = "tests of test/dashboard-cli.test.ts from before the change"
+tests = ["leaves no process behind when a background start gives up", "never deletes a lock another process already overwrote with its own pid"]
+[[tasks.criteria]]
+requirement = "The lock file of another dashboard stays."
+basis = "contract"
+source = "tests of test/dashboard-cli.test.ts from before the change"
+tests = ["never deletes a lock another process already overwrote with its own pid"]
+[[tasks.criteria]]
+requirement = "Everything else that the tests of the command demanded before still holds."
+basis = "contract"
+source = "tests of test/dashboard-cli.test.ts from before the change"
+tests = ["all other tests of test/dashboard-cli.test.ts"]
+
 [[tasks]]
 name = "cli_through_link"
+version = 2
 category = "bugfix"
 prompt = "After `npm install -g` on Linux and macOS the `skimroom` command exits with 0 and does nothing. npm installs commands as symbolic links. The CLI has to run when it is started through a link to it or to its directory, and must still do nothing when it is only imported."
-check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/cli-entrypoint.test.ts"]
+check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/cli-entrypoint.test.ts", "test/cli-link.test.ts"]
 [tasks.source]
 repository = "Skimroom"
 commit = "962716d1e99544a914c4562c6a925a1c40cb0c83"
 tests = ["test/cli-entrypoint.test.ts"]
 dependencies = ["node_modules"]
+
+[[tasks.criteria]]
+requirement = "The CLI runs when it is started through a link to it."
+basis = "task"
+source = "prompt: npm installs commands as symbolic links. The CLI has to run when it is started through a link to it"
+tests = ["runs when it is started through a link to the file"]
+[[tasks.criteria]]
+requirement = "The CLI runs when it is started through a link to its directory."
+basis = "task"
+source = "prompt: or to its directory"
+tests = ["runs when the CLI is started through a symbolic link"]
+[[tasks.criteria]]
+requirement = "Importing the module runs nothing."
+basis = "task"
+source = "prompt: must still do nothing when it is only imported"
+tests = ["does nothing when it is only imported"]
+[[tasks.criteria]]
+requirement = "The CLI still runs when it is started directly."
+basis = "contract"
+source = "README.md; package.json names it as the program"
+tests = ["still runs when it is started directly"]
 
 [[tasks]]
 name = "exact_numbers"
@@ -109,14 +177,46 @@ dependencies = ["node_modules"]
 
 [[tasks]]
 name = "proxy_edge_cases"
+version = 2
 category = "bugfix"
 prompt = "Fix these problems of LocalProxy. (1) Calling stop(), start() and stop() without waiting in between can leave a listener running; after all three have settled nothing may listen and `address` must be undefined. (2) \"[::1]\" has to be accepted as the host to bind to, but \"[127.0.0.1]\" must be rejected both there and in Host headers. (3) Host headers with an empty port (\"localhost:\") or a port above 65535, also after an IPv6 address, must be rejected. (4) The byte count of a request has to be right even if its upload is aborted."
-check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/proxy-lifecycle.test.ts", "test/proxy-security.test.ts"]
+check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/proxy-lifecycle.test.ts", "test/proxy-security.test.ts", "test/proxy-edge-cases.test.ts"]
 [tasks.source]
 repository = "Skimroom"
 commit = "06d66f739bed642594df4bfa2cc34584ab69c543"
 tests = ["test/proxy-lifecycle.test.ts", "test/proxy-security.test.ts"]
 dependencies = ["node_modules"]
+
+[[tasks.criteria]]
+requirement = "After stop(), start() and stop() without waiting, nothing listens and `address` is undefined."
+basis = "task"
+source = "prompt (1)"
+tests = ["handles a stop-start-stop sequence without leaving a listener running", "leaves no listener when a running proxy is stopped, started and stopped at once"]
+[[tasks.criteria]]
+requirement = "`[::1]` is accepted as host, and binding to it does the same as `::1`."
+basis = "task"
+source = "prompt (2): accepted as the host to bind to"
+tests = ["accepts loopback hosts and loopback upstream URLs", "binds to [::1] just as it does to ::1"]
+[[tasks.criteria]]
+requirement = "`[127.0.0.1]` is rejected as host and in Host headers."
+basis = "task"
+source = "prompt (2)"
+tests = ["rejects non-loopback host", "rejects non-loopback, malformed, and missing Host headers before forwarding", "checks ports in Host headers, also after an IPv6 address"]
+[[tasks.criteria]]
+requirement = "Host headers with an empty port or one above 65535 are rejected, also after an IPv6 address. Valid ones are not."
+basis = "task"
+source = "prompt (3)"
+tests = ["rejects non-loopback, malformed, and missing Host headers before forwarding", "checks ports in Host headers, also after an IPv6 address"]
+[[tasks.criteria]]
+requirement = "The record of a request whose upload is aborted counts the bytes that arrived."
+basis = "task"
+source = "prompt (4); requestBytes in src/proxy/types.ts, which other tests compare with the size of the body"
+tests = ["counts the bytes of a request whose upload is aborted"]
+[[tasks.criteria]]
+requirement = "Everything else that the tests of the proxy demanded before still holds."
+basis = "contract"
+source = "test/proxy-lifecycle.test.ts and test/proxy-security.test.ts before the change"
+tests = ["all other tests of these files"]
 
 [[tasks]]
 name = "log_numbers"
@@ -142,14 +242,41 @@ dependencies = ["node_modules"]
 
 [[tasks]]
 name = "durable_option"
+version = 2
 category = "feature"
 prompt = "Let `createSkimroom` also take `{ storage: { durable: { directory } } }`, with the options of DurableContentStore under `durable`, and create the durable store itself. Originals must be retrievable by a second instance with the same directory. Passing a store must keep working. Export a type SkimroomStorageOptions for the new form."
-check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/skimroom.test.ts"]
+check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/skimroom.test.ts", "test/durable-option.test.ts"]
 [tasks.source]
 repository = "Skimroom"
 commit = "cf52e86f9a2d7da5f7891c0979a971f2691038b0"
 tests = ["test/skimroom.test.ts"]
 dependencies = ["node_modules"]
+
+[[tasks.criteria]]
+requirement = "`storage: { durable: { directory } }` creates a durable store."
+basis = "task"
+source = "prompt: create the durable store itself"
+tests = ["accepts a durable storage configuration object"]
+[[tasks.criteria]]
+requirement = "A second instance with the same directory finds the originals."
+basis = "task"
+source = "prompt: Originals must be retrievable by a second instance"
+tests = ["accepts a durable storage configuration object"]
+[[tasks.criteria]]
+requirement = "The other options of DurableContentStore work under `durable`."
+basis = "task"
+source = "prompt: with the options of DurableContentStore under `durable`"
+tests = ["hands the other options under `durable` to the store"]
+[[tasks.criteria]]
+requirement = "Passing a store works as before."
+basis = "task"
+source = "prompt: Passing a store must keep working."
+tests = ["still uses a store that is passed", "all other tests of test/skimroom.test.ts"]
+[[tasks.criteria]]
+requirement = "The package exports the type SkimroomStorageOptions, which fits the new form."
+basis = "task"
+source = "prompt: Export a type SkimroomStorageOptions for the new form. src/index.ts says that it has the public exports"
+tests = ["exports the type SkimroomStorageOptions for the new form"]
 
 [[tasks]]
 name = "gemini_method"
