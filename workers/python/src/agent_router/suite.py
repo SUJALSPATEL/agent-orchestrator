@@ -186,7 +186,10 @@ class Material:
 def create_repository(material: Material, target: Path) -> None:
     material.start(target)
     identity = ["-c", "user.name=bench", "-c", "user.email=bench@localhost"]
-    for args in (["init", "-q"], ["add", "."], [*identity, "commit", "-qm", "Start"]):
+    # Files as they were committed: in a container, a script with the ends of lines that
+    # Windows may prefer does not even start.
+    settings = [["config", "core.autocrlf", "false"], ["config", "core.eol", "lf"]]
+    for args in (["init", "-q"], *settings, ["add", "."], [*identity, "commit", "-qm", "Start"]):
         done = command(["git", *args], target)
         if done.returncode != 0:
             raise RuntimeError(f"git {args[0]} failed: {done.stderr.strip()}")

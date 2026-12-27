@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -18,12 +19,20 @@ function executable(options: Record<string, unknown> | undefined): { path?: stri
   return path ? { path, found: true } : { found: false };
 }
 
-/** Codex enforces access with its own sandbox and never asks. */
-export function threadOptions(params: RunParams): ThreadOptions {
+/** Whether this runs in a container of `router-bench`, and not only says so. */
+const contained = process.env["ROUTER_CONTAINER"] === "1" && process.platform === "linux" && existsSync("/.dockerenv");
+
+/**
+ * Codex enforces access with its own sandbox and never asks. Not in a container:
+ * its sandbox for Linux needs rights that are taken away there. The container is
+ * the boundary then, with a workspace that cannot be written if it may not be.
+ */
+export function threadOptions(params: RunParams, container = contained): ThreadOptions {
   const effort = stringOption(params.options, "effort");
+  const own = params.access === "write" ? "workspace-write" : "read-only";
   return {
     workingDirectory: params.cwd,
-    sandboxMode: params.access === "write" ? "workspace-write" : "read-only",
+    sandboxMode: container ? "danger-full-access" : own,
     approvalPolicy: "never",
     networkAccessEnabled: params.network ?? false,
     // Searching goes through the provider and not through the sandbox.
