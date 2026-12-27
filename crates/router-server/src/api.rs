@@ -126,6 +126,10 @@ pub(crate) struct NewRun {
     risk: Option<Level>,
     /// Number of a GitHub issue to resolve; `task` may add to it.
     issue: Option<u64>,
+    #[serde(default)]
+    plan: bool,
+    #[serde(default)]
+    review: bool,
 }
 
 pub(crate) async fn create_run(
@@ -159,6 +163,8 @@ pub(crate) async fn create_run(
         complexity: new.complexity,
         risk: new.risk,
         issue,
+        plan: new.plan,
+        review: new.review,
     };
     let execution = engine.submit(request).await?;
     Ok((StatusCode::CREATED, Json(s.drive(engine, execution))))

@@ -261,7 +261,7 @@ const SENSITIVE: &[&str] = &[
     "workflows",
 ];
 
-fn sensitive(path: &str) -> bool {
+pub(crate) fn sensitive(path: &str) -> bool {
     let path = path.to_lowercase();
     path.split(|c: char| !c.is_alphanumeric()).any(|part| {
         SENSITIVE

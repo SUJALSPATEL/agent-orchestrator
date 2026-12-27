@@ -198,6 +198,8 @@ impl World {
             complexity: None,
             risk: None,
             issue: None,
+            plan: false,
+            review: false,
         }
     }
 

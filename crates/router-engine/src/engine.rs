@@ -173,11 +173,6 @@ impl Engine {
                     } else {
                         target
                     };
-                    if target.is_waiting() {
-                        return Err(EngineError::Invalid(format!(
-                            "the run was cancelled while {target}; submit it again"
-                        )));
-                    }
                     // A person asked for more, so automatic limits start over.
                     reset_limits(&mut run);
                     run.error = None;
@@ -239,7 +234,7 @@ impl Engine {
                 self.check_unchanged(run).await?;
                 if !accepting && let Some(concerns) = run.open_concerns() {
                     return Err(EngineError::Invalid(format!(
-                        "the checks do not settle whether this change is right, so approving it has to accept that explicitly\n{concerns}"
+                        "it is open whether this change is right, so approving it has to accept that explicitly\n{concerns}"
                     )));
                 }
                 (Integrating, None)

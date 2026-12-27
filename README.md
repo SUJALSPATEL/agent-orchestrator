@@ -6,15 +6,15 @@ Orchestrates between agents and assigns tasks according to effort and cost.
 
 `router` runs on your own machine. You describe a change; it chooses among the coding
 agents you already have (Claude, Codex, any ACP agent, any OpenAI-compatible model, or
-yourself), lets one of them work in an isolated git worktree, runs your tests, has a
-different agent review the result, and waits for your approval before touching your
-branch.
+yourself), lets one of them work in an isolated copy, runs your tests, has a different agent
+review the result if it is risky or in doubt, and waits for your approval before touching
+your branch.
 
 ```
-discover → explore → plan → implement → test ⇄ repair → review → your approval → integrate
+classify → one agent plans and implements → test ⇄ repair → (review) → your approval → integrate
 ```
 
-- **Your branch is safe.** Work happens in a separate worktree and is merged only after you
+- **Your branch is safe.** Work happens in a separate copy and is merged only after you
   approve that exact content. If your branch has moved on, the combination is checked first and
   needs a new approval. The program never force-resets, stashes or cleans your files, and
   pushes nothing unless you approve a change with `--pr`.
@@ -63,7 +63,7 @@ router approve 1a2b3c4d --pr    # open a pull request instead of merging here
 
 | Command | Purpose |
 |---|---|
-| `run TASK` | Start; `--profile economy`, `--role reviewer`, `--agent codex`, `--assign reviewer=claude`, `--max-cost 2` |
+| `run TASK` | Start; `--plan`, `--review`, `--profile economy`, `--role reviewer`, `--agent codex`, `--assign reviewer=claude`, `--max-cost 2` |
 | `runs`, `inspect`, `logs -f`, `diff` | Look at runs |
 | `approve`, `revise -m "..."`, `reject` | Decide about a plan or a finished change (`approve --accept-concerns` if the checks leave doubts) |
 | `resume`, `cancel`, `clean`, `prune` | Continue, stop, remove finished workspaces, or delete old history |
@@ -71,7 +71,8 @@ router approve 1a2b3c4d --pr    # open a pull request instead of merging here
 | `config`, `config path`, `config trust` | Show settings, or accept a project's settings |
 
 Add `--json` for scripts. `run` exits with 0 when it finished or is waiting for you, 2 when it
-needs attention, 130 when cancelled and 1 for errors.
+needs attention, 130 when cancelled and 1 for errors. `approve` exits with 2 if the change was not
+integrated after all, for example because the branch moved.
 
 `--issue` and `--pr` use GitHub's own program, [`gh`](https://cli.github.com), which you have
 to install and sign in to. Tested with a stand-in, not yet with the real one.
@@ -81,7 +82,7 @@ to install and sign in to. Tested with a stand-in, not yet with the real one.
 | Profile | Behaviour |
 |---|---|
 | `economy` | Cheapest suitable agent; Claude only after repairs fail |
-| `balanced` | Default: Codex implements if enabled, another agent reviews |
+| `balanced` | Default: one agent plans and implements (Codex if enabled); another reviews what is risky or in doubt |
 | `claude-led` | Claude plans, cheaper agents implement, Codex reviews |
 | `critical` | Exploration, a plan you approve, strongest agents, mandatory review |
 

@@ -177,6 +177,8 @@ impl Session {
             complexity: args.complexity,
             risk: args.risk,
             issue,
+            plan: args.plan,
+            review: args.review,
         };
         if let Err(error) = self.app.prune(false).await {
             tracing::warn!(%error, "old runs could not be deleted");
@@ -357,9 +359,21 @@ impl Session {
 
     async fn decide(&self, id: &str, choice: Choice) -> Outcome {
         let (run, engine) = self.find(id).await?;
+        let approving = !matches!(
+            choice,
+            Choice::Reject { .. } | Choice::RequestChanges { .. }
+        );
         let execution = engine.decide(run.id, choice).await?;
-        self.drive(&engine, execution, self.interactive(false))
-            .await
+        let code = self
+            .drive(&engine, execution, self.interactive(false))
+            .await?;
+        // Approved, but not integrated: scripts have to be able to tell.
+        let now = self.app.store.get_run(run.id).await?.run.state;
+        Ok(if approving && now == RunState::AwaitingFinalApproval {
+            ExitCode::from(STOPPED)
+        } else {
+            code
+        })
     }
 
     async fn runs(&self, limit: u32) -> Outcome {
@@ -399,6 +413,12 @@ impl Session {
                 a.kind, a.complexity, a.risk
             );
         }
+        if let Some(change) = &run.change_risk {
+            let why = render::clean(&change.signals.join("; "));
+            println!("Change:     {} risk  {why}", change.level);
+        }
+        let sessions = steps.iter().filter(|s| s.session_id.is_some()).count();
+        println!("Sessions:   {} ({sessions} with a known id)", steps.len());
         if let Some(plan) = &run.plan {
             println!(
                 "\n{}\n{}",

@@ -67,7 +67,8 @@ impl RunState {
             Failed | NeedsAttention => self.is_active(),
             Cancelled => self != Cancelled,
             Rejected => self.is_waiting() || self.is_stopped(),
-            _ if self.is_stopped() => next.is_active() && next != Created,
+            // A decision that was still to be made is still to be made.
+            _ if self.is_stopped() => next != Created && !next.is_stopped() && next != Completed,
             _ => match self {
                 Created => next == Discovering,
                 Discovering => matches!(next, Exploring | Planning | Implementing | Answering),

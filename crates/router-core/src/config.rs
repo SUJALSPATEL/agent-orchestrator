@@ -251,10 +251,11 @@ impl Default for Profile {
     fn default() -> Self {
         Self {
             description: String::new(),
-            explore: When::Auto,
+            // Whoever does the work can look around as well.
+            explore: When::Never,
             plan: When::Auto,
             plan_approval: When::Auto,
-            review: When::Always,
+            review: When::Auto,
             max_repairs: 2,
             max_review_repairs: 1,
             escalation: vec![],
@@ -428,15 +429,18 @@ impl Profile {
         self.explore.applies(a.complexity == Level::High)
     }
     pub fn wants_plan(&self, a: &crate::Assessment) -> bool {
-        self.plan
-            .applies(a.complexity > Level::Low || a.risk > Level::Low)
+        // One agent that plans and implements needs fewer sessions and loses
+        // nothing on the way. A plan of its own is for what should be agreed
+        // on before anything is written.
+        let risky = a.risk == Level::High && a.complexity > Level::Low;
+        let design = a.kind == crate::TaskKind::Architecture && a.complexity == Level::High;
+        self.plan.applies(risky || design)
     }
     pub fn wants_plan_approval(&self, a: &crate::Assessment) -> bool {
         self.plan_approval.applies(a.risk == Level::High)
     }
-    pub fn wants_review(&self, a: &crate::Assessment) -> bool {
-        self.review
-            .applies(a.complexity > Level::Low || a.risk > Level::Low)
+    pub fn wants_review(&self, change: &crate::change::ChangeRisk) -> bool {
+        self.review.applies(change.needs_review)
     }
 }
 

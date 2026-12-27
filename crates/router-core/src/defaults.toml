@@ -65,14 +65,12 @@ roles = ["implementer", "debugger"]
 
 [profiles.economy]
 description = "Minimise spending; escalate only when repairs fail."
-explore = "never"
-review = "auto"
 cost_weight = 3.0
 avoid = ["claude"]
 escalation = ["claude"]
 
 [profiles.balanced]
-description = "Inexpensive exploration, capable implementation, independent review."
+description = "One agent plans and implements; another reviews what is risky or in doubt."
 cost_weight = 1.0
 escalation = ["claude"]
 
@@ -82,6 +80,7 @@ implementer = ["codex"]
 [profiles.claude-led]
 description = "Claude plans; cheaper agents implement; another agent reviews."
 plan = "always"
+review = "always"
 cost_weight = 1.0
 escalation = ["claude"]
 

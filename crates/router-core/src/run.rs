@@ -1,8 +1,9 @@
 //! The persisted description of one execution.
 
 use crate::{
+    change::ChangeRisk,
     domain::{Assessment, Level, Role},
-    handoff::{Plan, Review},
+    handoff::{Plan, Review, Verdict},
     state::RunState,
     verification::{TestPlan, Verification},
 };
@@ -46,6 +47,11 @@ pub struct RunRequest {
     pub risk: Option<Level>,
     #[serde(default)]
     pub issue: Option<Issue>,
+    /// Have a planner or a reviewer take part whatever the profile says.
+    #[serde(default)]
+    pub plan: bool,
+    #[serde(default)]
+    pub review: bool,
 }
 
 impl RunRequest {
@@ -166,6 +172,9 @@ pub struct RunRecord {
     pub verification: Option<Verification>,
     #[serde(default)]
     pub combined: Option<Combined>,
+    /// What the change itself says about its risk.
+    #[serde(default)]
+    pub change_risk: Option<ChangeRisk>,
     /// An agent changed the settings or hooks of the `.git` it was given.
     #[serde(default)]
     pub metadata_changed: bool,
@@ -216,6 +225,7 @@ impl RunRecord {
             test_plan: None,
             verification: None,
             combined: None,
+            change_risk: None,
             metadata_changed: false,
             review: None,
             authors: Vec::new(),
@@ -238,13 +248,38 @@ impl RunRecord {
     /// Why an approval has to say that it accepts the open concerns.
     pub fn open_concerns(&self) -> Option<String> {
         let combined = self.combined.as_ref().map(|c| &c.verification);
-        let found: Vec<_> = [self.verification.as_ref(), combined]
+        let mut found: Vec<_> = [self.verification.as_ref(), combined]
             .into_iter()
             .flatten()
             .filter(|v| v.needs_acknowledgement())
             .map(Verification::describe)
             .collect();
+        found.extend(self.review_concern());
         (!found.is_empty()).then(|| found.join("\n"))
+    }
+
+    fn review_concern(&self) -> Option<String> {
+        let review = self.review.as_ref()?;
+        let risky = self
+            .change_risk
+            .as_ref()
+            .is_some_and(|c| c.level == Level::High);
+        match review.verdict {
+            Verdict::RequestChanges => Some(format!(
+                "review: {} requested changes ({} finding(s)): {}",
+                review.reviewer,
+                review.findings.len(),
+                review.summary.trim()
+            )),
+            Verdict::Inconclusive => Some(format!(
+                "review: it was called for, but there is no result: {}",
+                review.summary.trim()
+            )),
+            Verdict::Approve if risky && !review.independent => {
+                Some("review: the change is risky, and only its own author has looked at it".into())
+            }
+            Verdict::Approve => None,
+        }
     }
 
     pub fn short_id(&self) -> String {

@@ -5,6 +5,7 @@
 //! networks or a filesystem.
 
 pub mod budget;
+pub mod change;
 pub mod classify;
 pub mod config;
 pub mod domain;

@@ -89,6 +89,20 @@ impl GitHub {
         })
     }
 
+    /// The open pull request of a branch, if there is one. Also tells whether
+    /// `gh` can be used here at all.
+    pub async fn find_pull_request(
+        &self,
+        repo: &Path,
+        branch: &str,
+    ) -> Result<Option<String>, GitError> {
+        let list = [
+            "pr", "list", "--head", branch, "--state", "open", "--json", "url",
+        ];
+        let open: Vec<Url> = parse(&self.run(repo, &list, None).await?)?;
+        Ok(open.into_iter().next().map(|found| found.url))
+    }
+
     /// Opens a pull request, or finds the one that an interrupted attempt
     /// opened. Returns its address.
     pub async fn open_pull_request(
@@ -96,13 +110,6 @@ impl GitHub {
         repo: &Path,
         new: &NewPullRequest<'_>,
     ) -> Result<String, GitError> {
-        let list = [
-            "pr", "list", "--head", new.branch, "--state", "open", "--json", "url",
-        ];
-        let open: Vec<Url> = parse(&self.run(repo, &list, None).await?)?;
-        if let Some(found) = open.into_iter().next() {
-            return Ok(found.url);
-        }
         let mut args = vec![
             "pr",
             "create",

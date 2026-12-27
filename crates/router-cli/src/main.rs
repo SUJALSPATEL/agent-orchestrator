@@ -154,6 +154,12 @@ struct RunArgs {
     complexity: Option<Level>,
     #[arg(long, value_name = "LEVEL")]
     risk: Option<Level>,
+    /// Have an agent write a plan first, whatever the profile says
+    #[arg(long)]
+    plan: bool,
+    /// Have another agent review the change, whatever the profile says
+    #[arg(long)]
+    review: bool,
     /// Do not ask for approvals; leave the run waiting instead
     #[arg(long)]
     no_input: bool,

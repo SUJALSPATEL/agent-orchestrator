@@ -291,7 +291,8 @@ impl Brief<'_> {
         self.compose(
             "Implement the task below by editing files in the current directory, which is an isolated \
              copy of the repository.",
-            "Follow the repository's conventions and add or update tests for changed behaviour. Do not \
+            "Before editing, find out which files and behaviour are concerned and decide how to proceed; nobody \
+             else does that for you unless there is a plan above. Follow the repository's conventions and add or update tests for changed behaviour. Do not \
              commit, push or switch branches. Your changes will be tested and reviewed independently, so \
              report honestly anything you could not finish. The original tests and test configuration are run \
              against your change as well: if the task requires removing or loosening an existing test, say \

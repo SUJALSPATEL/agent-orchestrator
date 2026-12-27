@@ -52,6 +52,8 @@ fn run(task: &str) -> RunRecord {
         complexity: None,
         risk: None,
         issue: None,
+        plan: false,
+        review: false,
     })
 }
 

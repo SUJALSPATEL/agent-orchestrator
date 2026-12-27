@@ -19,7 +19,8 @@ use tokio_util::sync::CancellationToken;
 async fn a_change_is_planned_checked_reviewed_and_integrated_only_after_approval() {
     let world = World::new().await;
     let (a, b) = (Arc::new(capable()), Arc::new(capable()));
-    let engine = world.engine(vec![a.clone(), b.clone()], "");
+    let full = "[profiles.test]\nplan = \"always\"\nreview = \"always\"\n";
+    let engine = world.engine(vec![a.clone(), b.clone()], full);
     let run = world.run(&engine, world.request("Add pagination")).await;
 
     assert_eq!(
@@ -112,6 +113,57 @@ async fn failing_checks_are_repaired_a_bounded_number_of_times_and_then_escalate
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_session_is_enough_for_ordinary_work() {
+    let world = World::new().await;
+    let (a, b) = (Arc::new(capable()), Arc::new(capable()));
+    let engine = world.engine(vec![a.clone(), b.clone()], "");
+    let run = world.run(&engine, world.request("Add pagination")).await;
+    assert_eq!(run.state, RunState::AwaitingFinalApproval);
+    assert_eq!(world.store.steps(run.id).await.unwrap().len(), 1);
+    assert!(run.review.is_none() && run.plan.is_none());
+    let change = run.change_risk.as_ref().unwrap();
+    assert!(!change.needs_review, "{change:?}");
+    let run = decide(&engine, run.id, Choice::Approve).await;
+    assert_eq!(run.state, RunState::Completed);
+
+    // What the change touches decides, whatever the task sounds like.
+    let sly = || {
+        Arc::new(scripted(|task, _| {
+            if task.role.writes() {
+                std::fs::create_dir_all(task.cwd.join("src/auth")).unwrap();
+                std::fs::write(task.cwd.join("src/auth/token.js"), "x\n").unwrap();
+            }
+            Ok(r#"{"verdict":"request_changes","summary":"tokens never expire"}"#.into())
+        }))
+    };
+    let extra = "[profiles.test]\nmax_review_repairs = 0\n";
+    let engine = world.engine(vec![sly(), sly()], extra);
+    let run = world.run(&engine, world.request("Fix a typo")).await;
+    assert_eq!(
+        run.assessment.as_ref().unwrap().risk,
+        router_core::Level::Low
+    );
+    assert_eq!(
+        run.review.as_ref().map(|r| r.verdict),
+        Some(Verdict::RequestChanges)
+    );
+    // Nobody can miss that the reviewer objected.
+    let refused = engine.decide(run.id, Choice::Approve).await.unwrap_err();
+    assert!(refused.to_string().contains("never expire"), "{refused}");
+
+    // Cancelling while a decision is due keeps the decision open.
+    assert!(engine.cancel(run.id).await.unwrap());
+    let execution = engine.resume(run.id).await.unwrap();
+    let run = engine
+        .drive(execution, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(run.state, RunState::AwaitingFinalApproval);
+    let run = decide(&engine, run.id, Choice::ApproveDespiteConcerns).await;
+    assert_eq!(run.state, RunState::Completed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repair_can_succeed_and_review_findings_are_acted_on() {
     let world = World::new().await;
     let a = Arc::new(scripted(|task, call| {
@@ -129,7 +181,10 @@ async fn a_repair_can_succeed_and_review_findings_are_acted_on() {
             APPROVE.into()
         })
     }));
-    let engine = world.engine(vec![a.clone(), b], "[profiles.test]\nplan = \"never\"\n");
+    let engine = world.engine(
+        vec![a.clone(), b],
+        "[profiles.test]\nplan = \"never\"\nreview = \"always\"\n",
+    );
     let run = world.run(&engine, world.request("Add pagination")).await;
     assert_eq!(
         run.state,
@@ -301,7 +356,7 @@ async fn the_cost_limit_stops_further_agents() {
     });
     let engine = world.engine(
         vec![pricey.clone()],
-        "[profiles.test]\nmax_cost_usd = 1.0\n",
+        "[profiles.test]\nplan = \"always\"\nmax_cost_usd = 1.0\n",
     );
     let run = world.run(&engine, world.request("Add pagination")).await;
     assert_eq!(run.state, RunState::NeedsAttention);
@@ -392,7 +447,11 @@ async fn without_a_planner_easy_work_continues_and_risky_work_waits_for_a_person
         }))
     };
     let engine = world.engine(vec![cannot_plan()], "");
-    let run = world.run(&engine, world.request("Add pagination")).await;
+    let request = RunRequest {
+        plan: true,
+        ..world.request("Add pagination")
+    };
+    let run = world.run(&engine, request).await;
     assert_eq!(
         run.state,
         RunState::AwaitingFinalApproval,
@@ -414,7 +473,7 @@ async fn sessions_are_limited_per_run_and_per_day_even_without_a_price() {
     let world = World::new().await;
     let engine = world.engine(
         vec![Arc::new(capable())],
-        "[limits]\nmax_sessions = 2\n[profiles.test]\nplan = \"always\"\n",
+        "[limits]\nmax_sessions = 2\n[profiles.test]\nplan = \"always\"\nreview = \"always\"\n",
     );
     let run = world.run(&engine, world.request("Add pagination")).await;
     // Planned and implemented; the review would be the third.
@@ -428,7 +487,7 @@ async fn sessions_are_limited_per_run_and_per_day_even_without_a_price() {
     let (a, b) = (Arc::new(capable()), Arc::new(capable()));
     let engine = world.engine(
         vec![a.clone(), b.clone()],
-        "max_sessions_per_day = 1\n[profiles.test]\nplan = \"never\"\n",
+        "max_sessions_per_day = 1\n[profiles.test]\nplan = \"never\"\nreview = \"always\"\n",
     );
     // The limit is on `b`, the last agent table; `a` has worked above.
     world.run(&engine, world.request("Add pagination")).await;

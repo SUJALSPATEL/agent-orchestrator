@@ -87,13 +87,16 @@ The result is one of:
 | compromised | It passes only with the edited tests or test configuration, or runs fewer tests |
 | unverified | There are no checks |
 
-After a flaky, inconclusive or compromised result, or if a change deletes or weakens tests or
-alters the test configuration, integrating needs `router approve <run> --accept-concerns`.
+After a flaky, inconclusive or compromised result, or if a change deletes or weakens tests,
+alters the test configuration or continuous integration, or contains files that git would
+leave out, integrating needs `router approve <run> --accept-concerns`.
 
 Single tests are recognised in the output of cargo, go, pytest, unittest, `node --test`, Jest,
-Vitest, Mocha and TAP. Other tools are judged by exit code and error messages alone. Edits
-are recognised in the usual test folders and file names, and in the configuration of common
-runners; a helper script with an unusual name can escape this.
+Vitest, Mocha and TAP. Other tools are judged by exit code and error messages alone. That
+counts as passed only for `commands` that you configured; for a detected one the result is
+inconclusive. Edits are recognised in the usual test folders and file names, inside of Rust
+source files, and in the configuration of common runners. If tests were edited, the original
+ones are run against the new code as well.
 
 ## Profiles
 
@@ -102,7 +105,7 @@ default_profile = "mine"
 
 [profiles.mine]
 description = "Cheap, always reviewed"
-explore = "auto"          # never, auto, always
+explore = "never"         # never, auto, always
 plan = "auto"
 plan_approval = "auto"
 review = "always"
@@ -117,7 +120,22 @@ max_cost_usd = 3.0
 implementer = ["codex", "deepseek"]   # best first
 ```
 
-`auto` depends on the task's estimated complexity and risk. The estimate comes from the
+Without further settings, one agent plans and implements in a single session. With `auto`,
+
+- a **planner** comes first if the task is risky and not trivial, or a large redesign; you
+  then approve its plan. `router run --plan` asks for one in any case.
+- a **reviewer** is started after the checks if the change itself calls for it: it touches a
+  sensitive area, a database schema, the build or CI; it is very large; two smaller signs
+  come together (dependencies, something public changed, no test, many folders); the checks
+  leave doubts; tests were edited; or it took repeated repairs. `router run --review` asks
+  for one in any case.
+- an **explorer** comes first if the task is complex.
+
+Neither the task's wording nor an agent can lower the risk found in a change. If a reviewer
+requests changes and automatic repairs are used up, or if a risky change was reviewed only by
+its own author, approving needs `--accept-concerns`.
+
+The estimate for a task comes from the
 wording of the task, the files it names, how many folders they are spread over, whether they
 are in a sensitive area (such as `auth` or `migrations`) or change often, and whether there
 are working checks. It is made without a model, and every reason is shown. The length of the

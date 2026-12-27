@@ -9,7 +9,7 @@ use crate::engine::{
 use crate::step::Prompt;
 use router_agents::Probe;
 use router_core::{
-    Assessment, EventKind, Role, RunRecord, RunState, TaskKind,
+    Assessment, EventKind, Role, RunRecord, RunState, TaskKind, change,
     classify::{assess, classify},
     config::Profile,
     handoff::{Brief, Plan, Review, Verdict},
@@ -370,6 +370,7 @@ impl<'a> Driver<'a> {
         let next = match self.run.request.role {
             Some(role) if !role.writes() => RunState::Answering,
             Some(_) => RunState::Implementing,
+            None if self.run.request.plan => RunState::Planning,
             None if profile.wants_exploration(&assessment) => RunState::Exploring,
             None if profile.wants_plan(&assessment) => RunState::Planning,
             None => RunState::Implementing,
@@ -603,12 +604,31 @@ impl<'a> Driver<'a> {
                 )));
             }
         }
-        let next = if profile.wants_review(&self.assessment()) {
-            RunState::Reviewing
+        let diff = tree.files().diff(&self.base()).await?;
+        let change = change::assess(&change::Facts {
+            diff: &diff,
+            verification: self.run.verification.as_ref(),
+            expected: self.assessment().risk,
+            repairs: self.run.test_repairs,
+            escalated: self.run.escalated,
+        });
+        let wants_review = self.run.request.review || profile.wants_review(&change);
+        let why = change.signals.join("; ");
+        let level = change.level;
+        self.run.change_risk = Some(change);
+        let (next, reason) = if wants_review {
+            let why = if why.is_empty() { "always".into() } else { why };
+            (RunState::Reviewing, format!("{level} risk; {why}"))
         } else {
-            RunState::AwaitingFinalApproval
+            let why = if why.is_empty() {
+                String::new()
+            } else {
+                format!(" ({why})")
+            };
+            let text = format!("{level} risk, so no review by another agent{why}");
+            (RunState::AwaitingFinalApproval, text)
         };
-        Ok(self.go(next, None).await?)
+        Ok(self.go(next, Some(reason)).await?)
     }
 
     async fn review(&mut self) -> Phase {
@@ -761,6 +781,12 @@ impl<'a> Driver<'a> {
             .commit_on_branch(&info.branch, &info.base_commit, &tree, &title)
             .await?;
         let (remote, base) = repo.upstream(target).await?;
+        // Asked first: a branch that is published without a pull request
+        // would be a surprise.
+        let github = GitHub {
+            program: self.engine.config.runtime.gh.clone(),
+        };
+        let open = github.find_pull_request(repo.root(), &info.branch).await?;
         repo.publish(&remote, &commit, &info.branch).await?;
         let redactor = self.engine.store.redactor();
         let body = redactor.redact(&pull_request_body(&self.run));
@@ -772,10 +798,10 @@ impl<'a> Driver<'a> {
             // Something is left to be settled before anybody merges this.
             draft: self.run.open_concerns().is_some(),
         };
-        let program = self.engine.config.runtime.gh.clone();
-        let url = GitHub { program }
-            .open_pull_request(repo.root(), &new)
-            .await?;
+        let url = match open {
+            Some(url) => url,
+            None => github.open_pull_request(repo.root(), &new).await?,
+        };
         let message = format!("Opened {url}");
         self.event(EventKind::Note { message }).await?;
         self.run.pull_request = Some(url);
@@ -939,6 +965,17 @@ fn pull_request_body(run: &RunRecord) -> String {
             out.push_str(&format!("{}\n\nCompared with {at}.\n", v.describe()));
         }
         None => out.push_str("None were run.\n"),
+    }
+    if let Some(combined) = &run.combined {
+        let at = &combined.target_commit[..combined.target_commit.len().min(12)];
+        out.push_str(&format!(
+            "\nTogether with {at}: {}\n",
+            combined.verification.describe()
+        ));
+    }
+    if let Some(change) = &run.change_risk {
+        let why = change.signals.join("; ");
+        out.push_str(&format!("\nRisk of the change: {}. {why}\n", change.level));
     }
     if let Some(review) = &run.review {
         let whose = if review.independent {
