@@ -65,6 +65,7 @@ struct RunReply {
     error: Option<RunError>,
     session_id: Option<String>,
     model: Option<String>,
+    provider: Option<String>,
     usage: WireUsage,
     /// The agent's own estimate, never a billing statement.
     estimated_cost_usd: Option<f64>,
@@ -157,6 +158,7 @@ impl WorkerAgent {
             serde_json::from_value(reply?).map_err(|e| AgentError::Protocol(e.to_string()))?;
         report.session_id = reply.session_id.or(report.session_id.take());
         report.model = reply.model;
+        report.provider = reply.provider;
         report.usage = Usage {
             input_tokens: reply.usage.input_tokens,
             output_tokens: reply.usage.output_tokens,

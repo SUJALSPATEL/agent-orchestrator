@@ -1,3 +1,6 @@
+import { readdir, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { ModelReasoningEffort, ThreadEvent, ThreadItem, ThreadOptions } from "@openai/codex-sdk";
 import { bundledCodex, capture, findNpmCodex, findProgram, stringOption } from "./programs.ts";
 import type { Agent, AgentOffer, RunContext, RunParams, RunResult } from "./protocol.ts";
@@ -28,6 +31,39 @@ export function threadOptions(params: RunParams): ThreadOptions {
     ...(params.model ? { model: params.model } : {}),
     ...(effort ? { modelReasoningEffort: effort as ModelReasoningEffort } : {}),
   };
+}
+
+/**
+ * What Codex used, from its own log of the session: the events say neither the
+ * model nor the provider if Codex chose them. Nothing else is read from there.
+ */
+export async function codexModel(home: string, thread: string): Promise<{ model?: string; provider?: string }> {
+  // The first 48 bits of the id are the time in milliseconds, which is also
+  // the directory, in local time.
+  const started = Number.parseInt(thread.replaceAll("-", "").slice(0, 12), 16);
+  for (const shift of [0, -1, 1]) {
+    const day = new Date(started + shift * 86_400_000);
+    if (Number.isNaN(day.getTime())) return {};
+    const parts = [day.getFullYear(), day.getMonth() + 1, day.getDate()].map((n) => String(n).padStart(2, "0"));
+    const folder = join(home, "sessions", ...parts);
+    const names = await readdir(folder).catch(() => []);
+    const name = names.find((n) => n.endsWith(`-${thread}.jsonl`));
+    if (!name) continue;
+    const found: { model?: string; provider?: string } = {};
+    for (const line of (await readFile(join(folder, name), "utf8").catch(() => "")).split("\n")) {
+      if (!line.includes('"turn_context"') && !line.includes('"session_meta"')) continue;
+      try {
+        const { type, payload } = JSON.parse(line);
+        // The last turn is the one that has just ended.
+        if (type === "turn_context" && typeof payload?.model === "string") found.model = payload.model;
+        if (type === "session_meta" && typeof payload?.model_provider === "string") found.provider = payload.model_provider;
+      } catch {
+        // Unfinished or of an unknown format: then it is not known.
+      }
+    }
+    return found;
+  }
+  return {};
 }
 
 /** Accumulates thread events into a result. */
@@ -165,6 +201,10 @@ export const codex: Agent = {
       for await (const event of events) run.handle(event);
     } catch (error) {
       if (!run.result.error) run.fail(errorMessage(error));
+    }
+    if (run.result.sessionId) {
+      const home = process.env["CODEX_HOME"] || join(homedir(), ".codex");
+      Object.assign(run.result, await codexModel(home, run.result.sessionId));
     }
     if (context.signal.aborted) run.result.error = { kind: "cancelled", message: "cancelled" };
     return run.finish();

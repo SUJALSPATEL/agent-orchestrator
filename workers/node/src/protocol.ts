@@ -32,6 +32,8 @@ export interface RunResult {
   error?: { kind: ErrorKind; message: string };
   sessionId?: string;
   model?: string;
+  /** Who answered, if the agent says so. */
+  provider?: string;
   usage: { inputTokens?: number; outputTokens?: number; cachedTokens?: number };
   estimatedCostUsd?: number;
   /** Usage and cost include earlier runs of the resumed session. */

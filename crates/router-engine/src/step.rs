@@ -503,6 +503,7 @@ impl Driver<'_> {
         step.agent_version = report.version.clone().or(step.agent_version);
         step.duration_ms = Some(millis(started.elapsed()));
         step.model = report.model.clone().or(step.model);
+        step.provider = step.provider.or(report.provider.clone());
         step.usage = report.usage.clone();
         step.cost = report.cost;
         step.session_id = report.session_id.clone();

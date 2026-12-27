@@ -29,6 +29,8 @@ your user. Use a virtual machine or container for repositories or agents you do 
   address contains the token: do not share it.
 
 There is no telemetry. Repository contents go only to agents you enabled.
+Codex does not say which model it chose, so the model and provider are read from its own log of
+the session that the router started. Nothing else is taken from there.
 
 ## What a passed check does not prove
 

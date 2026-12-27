@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { buildOptions, ClaudeRun, toAction } from "../src/claude.ts";
-import { CodexRun, threadOptions } from "../src/codex.ts";
+import { buildOptions, ClaudeRun, claudeProvider, toAction } from "../src/claude.ts";
+import { codexModel, CodexRun, threadOptions } from "../src/codex.ts";
 import { claudeWindow, codexWindows } from "../src/quota.ts";
 import { condense } from "../src/skimroom.ts";
 import type { Action, AgentEvent, RunContext, RunParams } from "../src/protocol.ts";
@@ -111,6 +114,30 @@ test("resumed, limited and interrupted sessions are accounted for", () => {
   const codex = new CodexRun(context);
   codex.handle({ type: "turn.failed", error: { message: "You've hit your usage limit." } });
   assert.equal(codex.finish().error?.kind, "rate_limit");
+});
+
+test("the model and provider are those that were used, or unknown", async (t) => {
+  assert.equal(claudeProvider({}), "anthropic");
+  assert.equal(claudeProvider({ CLAUDE_CODE_USE_BEDROCK: "1" }), "bedrock");
+  assert.equal(claudeProvider({ ANTHROPIC_BASE_URL: "http://localhost:1" }), undefined);
+
+  const home = await mkdtemp(join(tmpdir(), "codex-home-"));
+  t.after(() => rm(home, { recursive: true }));
+  const now = new Date(2026, 11, 27, 18, 40);
+  const id = now.getTime().toString(16).padStart(12, "0");
+  const thread = `${id.slice(0, 8)}-${id.slice(8)}-7000-8000-000000000001`;
+  assert.deepEqual(await codexModel(home, thread), {});
+  const folder = join(home, "sessions", "2026", "12", "27");
+  await mkdir(folder, { recursive: true });
+  const line = (type: string, payload: object) => JSON.stringify({ type, payload });
+  const log = [
+    line("session_meta", { model_provider: "openai", instructions: "turn_context" }),
+    line("turn_context", { model: "first" }), line("response_item", { text: "\"turn_context\" model" }),
+    line("turn_context", { model: "second" }), '{"type":"turn_context","payl',
+  ];
+  await writeFile(join(folder, `rollout-2026-12-27T18-40-51-${thread}.jsonl`), log.join("\n"));
+  assert.deepEqual(await codexModel(home, thread), { model: "second", provider: "openai" });
+  assert.deepEqual(await codexModel(home, "not-an-id"), {});
 });
 
 test("Skimroom condenses a log without leaving references to its own memory", async () => {

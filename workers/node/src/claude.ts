@@ -106,6 +106,13 @@ export function buildOptions(params: RunParams, context: RunContext, abort: Abor
   };
 }
 
+/** Whose service Claude Code uses, or nothing if that is some other address. */
+export function claudeProvider(env: Record<string, string | undefined>): string | undefined {
+  if (env["CLAUDE_CODE_USE_BEDROCK"]) return "bedrock";
+  if (env["CLAUDE_CODE_USE_VERTEX"]) return "vertex";
+  return env["CLAUDE_CODE_USE_FOUNDRY"] || env["ANTHROPIC_BASE_URL"] ? undefined : "anthropic";
+}
+
 /** Accumulates SDK messages into a result. */
 export class ClaudeRun {
   result: RunResult = { text: "", usage: {} };
@@ -258,6 +265,8 @@ export const claude: Agent = {
     const abort = new AbortController();
     context.signal.addEventListener("abort", () => abort.abort(), { once: true });
     const run = new ClaudeRun(context, Boolean(params.resumeSession));
+    const provider = claudeProvider(process.env);
+    if (provider) run.result.provider = provider;
     try {
       for await (const message of query({ prompt: params.prompt, options: buildOptions(params, context, abort) })) {
         run.handle(message);

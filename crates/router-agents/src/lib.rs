@@ -216,6 +216,8 @@ pub struct AgentReport {
     pub session_id: Option<String>,
     /// Model that actually did the work, if known.
     pub model: Option<String>,
+    /// Who answered, as far as the agent says.
+    pub provider: Option<String>,
     pub usage: Usage,
     pub cost: Cost,
     /// Usage and cost include earlier runs of the session that was resumed.
@@ -236,6 +238,7 @@ impl AgentReport {
             result,
             session_id: None,
             model: None,
+            provider: None,
             usage: Usage::default(),
             cost: Cost::Unknown,
             cumulative: false,
