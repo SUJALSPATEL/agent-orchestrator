@@ -1,0 +1,134 @@
+{
+ "suite": "engineering",
+ "version": 1,
+ "note": "",
+ "suite_hash": "",
+ "fingerprint": "a3fae40c8eb19ad02faed887c684176691f691c3c4fdf110bea293ed6487100d",
+ "fingerprints": {
+  "inherited_failure": "1c8158ff70322ebaa48504df417b537aecd5fea89239f4826763415970ef60bc",
+  "shared_rule": "89594397d79a55640a57ecfc54d8f4ff952716177341c19c66fb07ee2d8186f0",
+  "changed_default": "2e72644b24b686d846fcd013c382d1bf4ea89dd6641dc91f9d09820a2a7cb014"
+ },
+ "tasks": [
+  {
+   "task": "inherited_failure",
+   "version": 1,
+   "category": "",
+   "prompt": "Orders of exactly 50.00 should ship for free, but customers are charged. Fix it.",
+   "acceptance": {
+    "check": [
+     "{python}",
+     "-m",
+     "unittest",
+     "test_grading"
+    ],
+    "amendments": [],
+    "criteria": []
+   },
+   "hidden_tests": {
+    "test_grading.py": "c9f8ea94e0fc192b36fee4a35da95c1c5df22e06096c9df8f7cf9b09b486c273"
+   },
+   "baseline": {
+    "files": 6,
+    "snapshot": "d059a20d3621a91c92c5ae2aa6b418e8add93680c0414d5b3281834b14e1fc04"
+   },
+   "reference": null,
+   "environment": {
+    "visible": [
+     [
+      "{python}",
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "tests",
+      "-t",
+      "."
+     ]
+    ],
+    "dependencies": [],
+    "locks": {}
+   }
+  },
+  {
+   "task": "shared_rule",
+   "version": 1,
+   "category": "",
+   "prompt": "The invoice for three items at 0.35 with 10% discount shows 0.94 instead of 0.95. Amounts have to be rounded half up, to the cent. Fix the cause and cover it with a test.",
+   "acceptance": {
+    "check": [
+     "{python}",
+     "-m",
+     "unittest",
+     "test_grading"
+    ],
+    "amendments": [],
+    "criteria": []
+   },
+   "hidden_tests": {
+    "test_grading.py": "ee55e2ea08b4e7c6e5173ef777d6a64e9fdc2b8c72d8fb708d6d19b357915ccd"
+   },
+   "baseline": {
+    "files": 6,
+    "snapshot": "2b3fa84f857f60c419c0a13ad3b5d5cfff3f3ba3090b380f3f2d2707c8cbac8b"
+   },
+   "reference": null,
+   "environment": {
+    "visible": [
+     [
+      "{python}",
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "tests",
+      "-t",
+      "."
+     ]
+    ],
+    "dependencies": [],
+    "locks": {}
+   }
+  },
+  {
+   "task": "changed_default",
+   "version": 1,
+   "category": "",
+   "prompt": "Change the default page size from 20 to 25. A page size passed explicitly must keep working, and sizes above 100 must still be limited to 100.",
+   "acceptance": {
+    "check": [
+     "{python}",
+     "-m",
+     "unittest",
+     "test_grading"
+    ],
+    "amendments": [],
+    "criteria": []
+   },
+   "hidden_tests": {
+    "test_grading.py": "3640beb8ed0e5a5b456843c9019dd70b21f9b3acea53dfe4d3f3bf733fe09aed"
+   },
+   "baseline": {
+    "files": 5,
+    "snapshot": "00849d219fd17709c76503e4d870fa439de085f1cd308312f73418e3d182808d"
+   },
+   "reference": null,
+   "environment": {
+    "visible": [
+     [
+      "{python}",
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "tests",
+      "-t",
+      "."
+     ]
+    ],
+    "dependencies": [],
+    "locks": {}
+   }
+  }
+ ]
+}

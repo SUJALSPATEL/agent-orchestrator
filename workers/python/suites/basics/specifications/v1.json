@@ -1,0 +1,71 @@
+{
+ "suite": "basics",
+ "version": 1,
+ "note": "",
+ "suite_hash": "",
+ "fingerprint": "b0416b409ad07d4700e636dbf7a2cd78baa354597761a56b7c0c80e54761b90c",
+ "fingerprints": {
+  "off_by_one": "a6423b002f1b8dcb28d68bcc699f28a91da84be7e2741fe2e412429e484bcb07",
+  "parse_duration": "a742cd93f7c5d0f7076ec1b668549fc8f59022a2411764e7d7bd8ae92d371510"
+ },
+ "tasks": [
+  {
+   "task": "off_by_one",
+   "version": 1,
+   "category": "",
+   "prompt": "Fix pages.py: page_count returns one page too many when the number of items is an exact multiple of the page size. No items means no pages.",
+   "acceptance": {
+    "check": [
+     "{python}",
+     "-m",
+     "unittest",
+     "test_grading"
+    ],
+    "amendments": [],
+    "criteria": []
+   },
+   "hidden_tests": {
+    "test_grading.py": "440bb31eabb809e198f10d804dccd076c8814f64ad4125853995650c4c9cb37e"
+   },
+   "baseline": {
+    "files": 1,
+    "snapshot": "f174043520819ee7066f5926d8df30df827d4f165388886bceaa17ae6d716c4f"
+   },
+   "reference": null,
+   "environment": {
+    "visible": [],
+    "dependencies": [],
+    "locks": {}
+   }
+  },
+  {
+   "task": "parse_duration",
+   "version": 1,
+   "category": "",
+   "prompt": "Implement parse_duration in durations.py as its docstring describes, and add unittest tests in test_durations.py.",
+   "acceptance": {
+    "check": [
+     "{python}",
+     "-m",
+     "unittest",
+     "test_grading"
+    ],
+    "amendments": [],
+    "criteria": []
+   },
+   "hidden_tests": {
+    "test_grading.py": "66f79295ed9ae4f2a050bc006d270a05b7f60c517fc4d35f834cb4257b032ee0"
+   },
+   "baseline": {
+    "files": 1,
+    "snapshot": "4719a77e89d8814eeaf7ee54e03bedec3f73bcf261c81bfbb70e716d0c3dee44"
+   },
+   "reference": null,
+   "environment": {
+    "visible": [],
+    "dependencies": [],
+    "locks": {}
+   }
+  }
+ ]
+}

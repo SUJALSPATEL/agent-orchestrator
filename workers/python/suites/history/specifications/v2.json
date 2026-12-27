@@ -1,0 +1,791 @@
+{
+ "suite": "history",
+ "version": 2,
+ "note": "exact_numbers no longer demands an undocumented counter. json_tokens demands a new version of the strategy, as documented, instead of 1.1.0, says so, and no longer demands 200,000 levels of nesting.",
+ "suite_hash": "",
+ "fingerprint": "1ca2bff4f7743bf50d4651657e99c5c63f42fdddce453b67c231ce58fec925d1",
+ "fingerprints": {
+  "doctor_store_index": "0fc105aaa0f48679cdda205950ce3d59fc4314e3a0299252bbddfa6322aaa567",
+  "wrap_gemini_flag": "876eabeafd4d4887af00daf6ff070a57936e1f620b20484054651e8cd9e67061",
+  "dashboard_orphan": "8fe8cca1e503f3e4a21658ba12a3ff7ee1e774b68d7273df07f3626394ff9be4",
+  "cli_through_link": "2ff98472dd5aa9b7138121216f049ff388088a69e92fb388a46a45e0a05d4b4c",
+  "exact_numbers": "40796fc26842307d75bda23c65502f847e9c3d0babb8a414c124c7fc7fab51c4",
+  "read_only_statistics": "5b6dcfe5f0b216d9204c6f1e55629087315571cb9f507a881fad616fbfd9cf0a",
+  "proxy_edge_cases": "0c596f5967bdec3765a106001bb7ed6765c1d3aec6ca51679e53800eecb40ac3",
+  "log_numbers": "7a15b7dbaf65e743d75bce1a786fb46891e1b90164d8dbb6f4cb4ca43e374829",
+  "store_capacity": "e1f627835bdbe2b92c6f97a9530560de60d463bc52c2add5436fb8203261bb16",
+  "durable_option": "e5bc43c3b120574f1f2170410820a6d12576fc0c3c4d35ca4995f819b7dce90c",
+  "gemini_method": "944b98461aef1bd0996a0f8f5262a5d85d48eb33b582e3b6e275516c29a64df3",
+  "json_tokens": "3a0455119e79f921c6386489a36e7fb1ca731eee49f7be166ef16f1a6b4391c7",
+  "mcp_original": "f585e4878e192192c2a354dbac127bc721a5ad1d192036cea015a37c8a895611"
+ },
+ "tasks": [
+  {
+   "task": "doctor_store_index",
+   "version": 1,
+   "category": "bugfix",
+   "prompt": "`skimroom doctor` warns about the durable store index of every healthy store that holds an original. It should report PASS for an index that the durable store itself has written, and still warn about one that is broken.",
+   "acceptance": {
+    "check": [
+     "node",
+     "node_modules/vitest/vitest.mjs",
+     "run",
+     "test/doctor.test.ts"
+    ],
+    "amendments": [],
+    "criteria": []
+   },
+   "hidden_tests": {
+    "test/doctor.test.ts": "d11aba48c92e18f0f6956aa73eda3f7bb2f8e8e6f9ce05b9f580c0ec6b8a33bb"
+   },
+   "baseline": {
+    "files": 168,
+    "snapshot": "40a419b38f5b17f83d0a5f3bc9b9454ceaa3b01b2db486df8b41e2b8b8a97014",
+    "repository": "Skimroom",
+    "commit": "df39ed663ddf87110f37b8779de74f794e49526d",
+    "tree": "051aaa92361942c3b8e852c1e660a1aaf60d05e4"
+   },
+   "reference": "d394507282003f418be0863bf268217bbd64fbce",
+   "environment": {
+    "visible": [
+     [
+      "node",
+      "node_modules/typescript/bin/tsc",
+      "-p",
+      "tsconfig.json",
+      "--noEmit"
+     ],
+     [
+      "node",
+      "node_modules/vitest/vitest.mjs",
+      "run"
+     ]
+    ],
+    "dependencies": [
+     "node_modules"
+    ],
+    "locks": {
+     "package-lock.json": "dc5f2c2ca32c27420dbc37edca928e4aa146cae27b775fa26c002394692d7bb3"
+    }
+   }
+  },
+  {
+   "task": "wrap_gemini_flag",
+   "version": 1,
+   "category": "bugfix",
+   "prompt": "`skimroom wrap gemini --override-base-url` silently accepts the flag although it has no effect: it is meant for Claude Code only. Reject it the way `wrap codex` rejects flags that are not for it: exit code 1, the usage, and a message containing \"--override-base-url is specific to Claude Code\". Gemini must not be started.",
+   "acceptance": {
+    "check": [
+     "node",
+     "node_modules/vitest/vitest.mjs",
+     "run",
+     "test/wrap-gemini.test.ts"
+    ],
+    "amendments": [],
+    "criteria": []
+   },
+   "hidden_tests": {
+    "test/wrap-gemini.test.ts": "f46b2166f105bca892212d090e825c6f3709ea941d08e692ad0546a61860b8c4"
+   },
+   "baseline": {
+    "files": 143,
+    "snapshot": "33469819baf9c37048bb8a551a972c8c636cffe3138c60abbdeebc54a163d2dd",
+    "repository": "Skimroom",
+    "commit": "0c0682972e0f287592a1e681ac7f52a3130689a4",
+    "tree": "1ad257d208ef25c680da5b8f8165be27132202fe"
+   },
+   "reference": "3be16a484654c6b712f4fcc19ad2a481432088e9",
+   "environment": {
+    "visible": [
+     [
+      "node",
+      "node_modules/typescript/bin/tsc",
+      "-p",
+      "tsconfig.json",
+      "--noEmit"
+     ],
+     [
+      "node",
+      "node_modules/vitest/vitest.mjs",
+      "run"
+     ]
+    ],
+    "dependencies": [
+     "node_modules"
+    ],
+    "locks": {
+     "package-lock.json": "8c710c49b78b1471a4c893f03486afe86fdaea05ac107faaf81b177082c6786e"
+    }
+   }
+  },
+  {
+   "task": "dashboard_orphan",
+   "version": 1,
+   "category": "bugfix",
+   "prompt": "When `skimroom dashboard start` gives up because the background process did not become ready, that process keeps running although nothing tracks it any more. Stop it.",
+   "acceptance": {
+    "check": [
+     "node",
+     "node_modules/vitest/vitest.mjs",
+     "run",
+     "test/dashboard-cli.test.ts"
+    ],
+    "amendments": [],
+    "criteria": []
+   },
+   "hidden_tests": {
+    "test/dashboard-cli.test.ts": "a9edb87b4aff5521a50f87fc5be268efa930e38e1b3a60722f46ea396c143ae5"
+   },
+   "baseline": {
+    "files": 168,
+    "snapshot": "05ce65b9a787b153f920d1c112e4e26301778b1d4790d13ee553ead26aa7d405",
+    "repository": "Skimroom",
+    "commit": "d394507282003f418be0863bf268217bbd64fbce",
+    "tree": "22f4d24c9cea9acc7649c416382874c334d8d254"
+   },
+   "reference": "61e2281700e38565f0d2302a0d7c47727467b4aa",
+   "environment": {
+    "visible": [
+     [
+      "node",
+      "node_modules/typescript/bin/tsc",
+      "-p",
+      "tsconfig.json",
+      "--noEmit"
+     ],
+     [
+      "node",
+      "node_modules/vitest/vitest.mjs",
+      "run"
+     ]
+    ],
+    "dependencies": [
+     "node_modules"
+    ],
+    "locks": {
+     "package-lock.json": "dc5f2c2ca32c27420dbc37edca928e4aa146cae27b775fa26c002394692d7bb3"
+    }
+   }
+  },
+  {
+   "task": "cli_through_link",
+   "version": 1,
+   "category": "bugfix",
+   "prompt": "After `npm install -g` on Linux and macOS the `skimroom` command exits with 0 and does nothing. npm installs commands as symbolic links. The CLI has to run when it is started through a link to it or to its directory, and must still do nothing when it is only imported.",
+   "acceptance": {
+    "check": [
+     "node",
+     "node_modules/vitest/vitest.mjs",
+     "run",
+     "test/cli-entrypoint.test.ts"
+    ],
+    "amendments": [],
+    "criteria": []
+   },
+   "hidden_tests": {
+    "test/cli-entrypoint.test.ts": "8b1885792a5b0d9a82e8d5534a20f6fc673eaac021b6980b3ce3f723a260b883"
+   },
+   "baseline": {
+    "files": 166,
+    "snapshot": "c8506ef27e1f1ec08025767d3b09ed109f96353335c9fd64c9cb706c197c0bfe",
+    "repository": "Skimroom",
+    "commit": "38a7f444eb0e0de1d5f553e490e88e66a7dcc544",
+    "tree": "58c610fa96ff972bec284afedc124954e522065a"
+   },
+   "reference": "962716d1e99544a914c4562c6a925a1c40cb0c83",
+   "environment": {
+    "visible": [
+     [
+      "node",
+      "node_modules/typescript/bin/tsc",
+      "-p",
+      "tsconfig.json",
+      "--noEmit"
+     ],
+     [
+      "node",
+      "node_modules/vitest/vitest.mjs",
+      "run"
+     ]
+    ],
+    "dependencies": [
+     "node_modules"
+    ],
+    "locks": {
+     "package-lock.json": "dc5f2c2ca32c27420dbc37edca928e4aa146cae27b775fa26c002394692d7bb3"
+    }
+   }
+  },
+  {
+   "task": "exact_numbers",
+   "version": 2,
+   "category": "bugfix",
+   "prompt": "Optimizing an Anthropic request rewrites the whole body with JSON.parse and JSON.stringify, which silently changes numbers in unrelated fields that JavaScript cannot represent exactly, such as 12345678901234567890 or -0. Leave the body of such requests unchanged, byte for byte.",
+   "acceptance": {
+    "check": [
+     "node",
+     "node_modules/vitest/vitest.mjs",
+     "run",
+     "test/anthropic-transform.test.ts"
+    ],
+    "amendments": [
+     {
+      "file": "test/anthropic-transform.test.ts",
+      "old": "    expect(outcome.record.examinedToolResults).toBe(0);\n    expect(outcome.record.optimizedToolResults).toBe(0);\n    // The same request",
+      "new": "    expect(outcome.record.optimizedToolResults).toBe(0);\n    // The same request",
+      "basis": "internal",
+      "reason": "Whether a refused request counts its tool results as examined is not documented anywhere. The public field only says how many were examined, and both looking at them before refusing and refusing first are right."
+     }
+    ],
+    "criteria": [
+     {
+      "requirement": "A request with an integer beyond the safe range, or with -0, is not rewritten.",
+      "basis": "task",
+      "source": "prompt: Leave the body of such requests unchanged, byte for byte.",
+      "tests": [
+       "preserves requests whose numbers cannot be re-serialized exactly: outcome.kind is unchanged"
+      ]
+     },
+     {
+      "requirement": "The record of a request that is not rewritten reports no optimized tool results.",
+      "basis": "contract",
+      "source": "README.md and docs/adr/0007: the record contains examined/eligible/optimized counts; `transformed` only if the body differs",
+      "tests": [
+       "preserves requests whose numbers cannot be re-serialized exactly: optimizedToolResults is 0"
+      ]
+     },
+     {
+      "requirement": "A request whose numbers are safe is still optimized.",
+      "basis": "contract",
+      "source": "prompt speaks of `such requests` only; src/providers/anthropic-transform.ts and its tests before the change",
+      "tests": [
+       "preserves requests whose numbers cannot be re-serialized exactly: transformed.kind is transformed"
+      ]
+     },
+     {
+      "requirement": "Everything that the tests of the transformer demanded before still holds.",
+      "basis": "contract",
+      "source": "test/anthropic-transform.test.ts before the change, which agents can read and run",
+      "tests": [
+       "all other tests of test/anthropic-transform.test.ts"
+      ]
+     }
+    ]
+   },
+   "hidden_tests": {
+    "test/anthropic-transform.test.ts": "68f744a2db04c5e0949e467cada16c93a93e3e0e67d1bb45f7d90c4802f81260"
+   },
+   "baseline": {
+    "files": 103,
+    "snapshot": "9af2cc39b20bbc106a72fbb6ea6d7e9cc7bd0b30c4c31785843e22ef7c470680",
+    "repository": "Skimroom",
+    "commit": "b5a6d45c1837656fea7149d671b182e495827b6d",
+    "tree": "7130e5a925d5e857941dbd7a734aa35e89c04af4"
+   },
+   "reference": "9a4812a6f179dbf9aed0f16520002d33f4540134",
+   "environment": {
+    "visible": [
+     [
+      "node",
+      "node_modules/typescript/bin/tsc",
+      "-p",
+      "tsconfig.json",
+      "--noEmit"
+     ],
+     [
+      "node",
+      "node_modules/vitest/vitest.mjs",
+      "run"
+     ]
+    ],
+    "dependencies": [
+     "node_modules"
+    ],
+    "locks": {
+     "package-lock.json": "8c710c49b78b1471a4c893f03486afe86fdaea05ac107faaf81b177082c6786e"
+    }
+   }
+  },
+  {
+   "task": "read_only_statistics",
+   "version": 1,
+   "category": "bugfix",
+   "prompt": "`InMemoryContentStore.statistics()` deletes expired entries as a side effect. Asking for statistics must not change the store: count only entries that are still valid, and leave expired ones where they are, so that getting one still fails with ContentExpiredError.",
+   "acceptance": {
+    "check": [
+     "node",
+     "node_modules/vitest/vitest.mjs",
+     "run",
+     "test/storage.test.ts"
+    ],
+    "amendments": [],
+    "criteria": []
+   },
+   "hidden_tests": {
+    "test/storage.test.ts": "38e0ef1d11ea0224171e61a23d962ec1c0b8270c1380ad860a0b1b8d86c2874b"
+   },
+   "baseline": {
+    "files": 93,
+    "snapshot": "9c795566c0e2dec92a3537353d561c3fd6b1422bd91228694310044127799754",
+    "repository": "Skimroom",
+    "commit": "33fa03a5d7e17320360186cda42cd553653041ae",
+    "tree": "28795668762bd789edabee0aaafa8e252045a2a2"
+   },
+   "reference": "5d49995a5f2e7bfe6ee8fce8f1a210c638826fbe",
+   "environment": {
+    "visible": [
+     [
+      "node",
+      "node_modules/typescript/bin/tsc",
+      "-p",
+      "tsconfig.json",
+      "--noEmit"
+     ],
+     [
+      "node",
+      "node_modules/vitest/vitest.mjs",
+      "run"
+     ]
+    ],
+    "dependencies": [
+     "node_modules"
+    ],
+    "locks": {
+     "package-lock.json": "8c710c49b78b1471a4c893f03486afe86fdaea05ac107faaf81b177082c6786e"
+    }
+   }
+  },
+  {
+   "task": "proxy_edge_cases",
+   "version": 1,
+   "category": "bugfix",
+   "prompt": "Fix these problems of LocalProxy. (1) Calling stop(), start() and stop() without waiting in between can leave a listener running; after all three have settled nothing may listen and `address` must be undefined. (2) \"[::1]\" has to be accepted as the host to bind to, but \"[127.0.0.1]\" must be rejected both there and in Host headers. (3) Host headers with an empty port (\"localhost:\") or a port above 65535, also after an IPv6 address, must be rejected. (4) The byte count of a request has to be right even if its upload is aborted.",
+   "acceptance": {
+    "check": [
+     "node",
+     "node_modules/vitest/vitest.mjs",
+     "run",
+     "test/proxy-lifecycle.test.ts",
+     "test/proxy-security.test.ts"
+    ],
+    "amendments": [],
+    "criteria": []
+   },
+   "hidden_tests": {
+    "test/proxy-lifecycle.test.ts": "a9ff5255f56dd81af1e1cfb6021cc44c95cdf119d9c8ae959e960f899411f2d1",
+    "test/proxy-security.test.ts": "0cd2440e1a14b9813d91033297e23ad407bed18261a57c477ccfc77b644135cf"
+   },
+   "baseline": {
+    "files": 77,
+    "snapshot": "20061d6a0e50f255f786c8ccafc3894022f2145395e7b01e7ea938546c268369",
+    "repository": "Skimroom",
+    "commit": "94b65e3e3dd24c1d676a0e5d9ed8291b69d7575d",
+    "tree": "a68868a3b755e6acb15aae0b45fb825d75849c94"
+   },
+   "reference": "06d66f739bed642594df4bfa2cc34584ab69c543",
+   "environment": {
+    "visible": [
+     [
+      "node",
+      "node_modules/typescript/bin/tsc",
+      "-p",
+      "tsconfig.json",
+      "--noEmit"
+     ],
+     [
+      "node",
+      "node_modules/vitest/vitest.mjs",
+      "run"
+     ]
+    ],
+    "dependencies": [
+     "node_modules"
+    ],
+    "locks": {
+     "package-lock.json": "15df15fa1db12d4cc29ee206a6a95b8d13362d4cd89390111f517c52210797d9"
+    }
+   }
+  },
+  {
+   "task": "log_numbers",
+   "version": 1,
+   "category": "bugfix",
+   "prompt": "Log compaction treats lines as repetitions even if they differ in numbers that matter, such as `status=200` and `status=500`. Lines may only count as equal if they differ in timestamps, in timing fields such as `latency=12ms`, in UUIDs or long hexadecimal values of correlation fields such as `request_id` or `trace_id`, or in memory addresses. Everything else has to be equal, including counters, severities, exit codes and ids of other shapes such as `request_id=req-0001`. Never collapse stack frames, error lines, failed HTTP statuses (4xx, 5xx) or non-zero exit codes. When in doubt, keep the line.",
+   "acceptance": {
+    "check": [
+     "node",
+     "node_modules/vitest/vitest.mjs",
+     "run",
+     "test/log-compaction.test.ts"
+    ],
+    "amendments": [],
+    "criteria": []
+   },
+   "hidden_tests": {
+    "test/log-compaction.test.ts": "533e9f87b7e9374aaeb65f3badcf9f243ed47f4ab27b96fdeef1adb7a74b75dd"
+   },
+   "baseline": {
+    "files": 41,
+    "snapshot": "e0f2d1e26ac8259d532c3dfaec23e5e00ecce0eb492ef467c2ff7ebb66a434ca",
+    "repository": "Skimroom",
+    "commit": "29c8f37b5d4570fd25954f0c01cbd6e50f1f8a86",
+    "tree": "be050cbb7d123101b1c9411bfeb87f7ce1786763"
+   },
+   "reference": "3cde3d6408343f2cc45a7a869a5a5cca785cdc2c",
+   "environment": {
+    "visible": [
+     [
+      "node",
+      "node_modules/typescript/bin/tsc",
+      "-p",
+      "tsconfig.json",
+      "--noEmit"
+     ],
+     [
+      "node",
+      "node_modules/vitest/vitest.mjs",
+      "run"
+     ]
+    ],
+    "dependencies": [
+     "node_modules"
+    ],
+    "locks": {
+     "package-lock.json": "6fc34851f444c2246a91d3a4c5c0328296cfd56e998581e3bc8cc87d49616e5f"
+    }
+   }
+  },
+  {
+   "task": "store_capacity",
+   "version": 1,
+   "category": "bugfix",
+   "prompt": "InMemoryContentStore can hold more than its `maxBytes`: a single entry larger than that is stored anyway. Reject such an entry with ContentLimitError, whose `bytes` and `limit` are the size of the entry and `maxBytes`, before anything in the store changes. Also reject configurations that make no sense with a new exported error ContentStoreConfigurationError: limits and a default lifetime that are not positive integers, and an explicit `maxEntryBytes` above an explicit `maxBytes`. If only `maxBytes` is given and it is below the default entry limit, that is fine. When an original is evicted during an optimization, the result must say `originalRetained: false`.",
+   "acceptance": {
+    "check": [
+     "node",
+     "node_modules/vitest/vitest.mjs",
+     "run",
+     "test/retention.test.ts",
+     "test/storage.test.ts"
+    ],
+    "amendments": [],
+    "criteria": []
+   },
+   "hidden_tests": {
+    "test/retention.test.ts": "3f160898611e81e06e6ba7d3b8c222b9bcae45077dff3c58c0d0a2ca118638bd",
+    "test/storage.test.ts": "13df874890b5d5721e2d3378711c2498fac8c6cd7e40abf8574159b3931f3dce"
+   },
+   "baseline": {
+    "files": 41,
+    "snapshot": "f11b82fa6db4f9d3fb501ee4a7ad752f932cb89abde6b9378246ad6fbcab4301",
+    "repository": "Skimroom",
+    "commit": "3cde3d6408343f2cc45a7a869a5a5cca785cdc2c",
+    "tree": "5fe942cd9979b337c718303f11fe63f8cb49dcc2"
+   },
+   "reference": "eeb06c0a43847a55aa96b499a9d08d7cb4235610",
+   "environment": {
+    "visible": [
+     [
+      "node",
+      "node_modules/typescript/bin/tsc",
+      "-p",
+      "tsconfig.json",
+      "--noEmit"
+     ],
+     [
+      "node",
+      "node_modules/vitest/vitest.mjs",
+      "run"
+     ]
+    ],
+    "dependencies": [
+     "node_modules"
+    ],
+    "locks": {
+     "package-lock.json": "6fc34851f444c2246a91d3a4c5c0328296cfd56e998581e3bc8cc87d49616e5f"
+    }
+   }
+  },
+  {
+   "task": "durable_option",
+   "version": 1,
+   "category": "feature",
+   "prompt": "Let `createSkimroom` also take `{ storage: { durable: { directory } } }`, with the options of DurableContentStore under `durable`, and create the durable store itself. Originals must be retrievable by a second instance with the same directory. Passing a store must keep working. Export a type SkimroomStorageOptions for the new form.",
+   "acceptance": {
+    "check": [
+     "node",
+     "node_modules/vitest/vitest.mjs",
+     "run",
+     "test/skimroom.test.ts"
+    ],
+    "amendments": [],
+    "criteria": []
+   },
+   "hidden_tests": {
+    "test/skimroom.test.ts": "7b13c0cc2b50f805a72e2c86f461d9cd26a96f890824452acf529548eeb1427b"
+   },
+   "baseline": {
+    "files": 48,
+    "snapshot": "027b243cdade6e7c36a4d108ab0869bb048990bf3940c310723459d0f356d6c1",
+    "repository": "Skimroom",
+    "commit": "e8a5c0af46148703394697bb1e146aa9eefe8142",
+    "tree": "31283478aa592cc7ceb4244916c1807de433fbb8"
+   },
+   "reference": "cf52e86f9a2d7da5f7891c0979a971f2691038b0",
+   "environment": {
+    "visible": [
+     [
+      "node",
+      "node_modules/typescript/bin/tsc",
+      "-p",
+      "tsconfig.json",
+      "--noEmit"
+     ],
+     [
+      "node",
+      "node_modules/vitest/vitest.mjs",
+      "run"
+     ]
+    ],
+    "dependencies": [
+     "node_modules"
+    ],
+    "locks": {
+     "package-lock.json": "6fc34851f444c2246a91d3a4c5c0328296cfd56e998581e3bc8cc87d49616e5f"
+    }
+   }
+  },
+  {
+   "task": "gemini_method",
+   "version": 1,
+   "category": "bugfix",
+   "prompt": "The proxy answers a GET request to a valid Gemini path such as /v1beta/models/gemini-2.0-flash:generateContent with 404. As for the other providers it should be 405 with an `Allow: POST` header, and nothing may be sent upstream.",
+   "acceptance": {
+    "check": [
+     "node",
+     "node_modules/vitest/vitest.mjs",
+     "run",
+     "test/gemini-provider.test.ts"
+    ],
+    "amendments": [],
+    "criteria": []
+   },
+   "hidden_tests": {
+    "test/gemini-provider.test.ts": "e3f62ad47658e60053841021ca17936da24c4e22dededb3039bdf177c802d5f5"
+   },
+   "baseline": {
+    "files": 143,
+    "snapshot": "391bc54b09ec0cad93414f5265e36f2ae0593030ae09bc13c763039b16c5fa0e",
+    "repository": "Skimroom",
+    "commit": "3be16a484654c6b712f4fcc19ad2a481432088e9",
+    "tree": "eb1692ef8a63ccb352f8762c33e37cb8b4b1a579"
+   },
+   "reference": "382762280a2ae6d5046f2326f86193f1009905e0",
+   "environment": {
+    "visible": [
+     [
+      "node",
+      "node_modules/typescript/bin/tsc",
+      "-p",
+      "tsconfig.json",
+      "--noEmit"
+     ],
+     [
+      "node",
+      "node_modules/vitest/vitest.mjs",
+      "run"
+     ]
+    ],
+    "dependencies": [
+     "node_modules"
+    ],
+    "locks": {
+     "package-lock.json": "8c710c49b78b1471a4c893f03486afe86fdaea05ac107faaf81b177082c6786e"
+    }
+   }
+  },
+  {
+   "task": "json_tokens",
+   "version": 2,
+   "category": "bugfix",
+   "prompt": "JSON compaction parses and serializes again, which loses data: duplicate keys disappear, integer-like keys are reordered, 1.10 becomes 1.1 and large integers are rounded. It should remove only the whitespace between tokens and keep every token exactly as it was written. Then large integers and -0 are no longer a reason to refuse. Invalid JSON must still be refused, and input without such whitespace is unchanged with the reason \"no-optimization-benefit\". The metadata of the strategy has to stay true to its documentation.",
+   "acceptance": {
+    "check": [
+     "node",
+     "node_modules/vitest/vitest.mjs",
+     "run",
+     "test/json-compaction.test.ts"
+    ],
+    "amendments": [
+     {
+      "file": "test/json-compaction.test.ts",
+      "old": "      name: \"json-compaction\",\n      version: \"1.1.0\",\n    });",
+      "new": "      name: \"json-compaction\",\n    });\n    const version = result.appliedStrategies[0]?.version ?? \"\";\n    expect(version).toMatch(/^[1-9]\\d*\\.\\d+\\.\\d+$/);\n    expect(version).not.toBe(\"1.0.0\");",
+      "basis": "contract",
+      "reason": "src/types.ts documents the field as `Semantic version of the strategy's behavior`, and the behavior changes, so the version has to. Nothing says by how much: 1.0.1, 1.1.0 and 2.0.0 can all be argued for."
+     },
+     {
+      "file": "test/json-compaction.test.ts",
+      "old": "  it(\"handles deep nesting\", () => {\n    const depth = 200_000;\n    expect(compacted(apply(`${\"[ \".repeat(depth)}${\"] \".repeat(depth)}`))).toBe(\n      `${\"[\".repeat(depth)}${\"]\".repeat(depth)}`,\n    );\n  });\n",
+      "new": "",
+      "basis": "internal",
+      "reason": "200,000 levels of nesting tell a loop from a recursion, not right from wrong. No depth is documented, and the code before the change fails from about 3,000 levels on without the task calling that a problem."
+     }
+    ],
+    "criteria": [
+     {
+      "requirement": "Only the whitespace between tokens is removed; every token stays as it was written: duplicate keys, order of keys, spelling of numbers and escapes.",
+      "basis": "task",
+      "source": "prompt: It should remove only the whitespace between tokens and keep every token exactly as it was written.",
+      "tests": [
+       "json-compaction: token preservation, keeps ... verbatim",
+       "removes only insignificant whitespace from generated documents"
+      ]
+     },
+     {
+      "requirement": "Large integers and -0 are compacted instead of refused.",
+      "basis": "task",
+      "source": "prompt: Then large integers and -0 are no longer a reason to refuse.",
+      "tests": [
+       "keeps integers beyond MAX_SAFE_INTEGER verbatim",
+       "keeps negative zero verbatim"
+      ]
+     },
+     {
+      "requirement": "Invalid JSON is refused, also with a byte order mark, with other whitespace than JSON's four characters, and with numbers such as 01 and 1.",
+      "basis": "task",
+      "source": "prompt: Invalid JSON must still be refused. The reason and message are those of the tests before the change.",
+      "tests": [
+       "json-compaction: malformed input"
+      ]
+     },
+     {
+      "requirement": "Input without whitespace between tokens is unchanged, with the reason no-optimization-benefit.",
+      "basis": "task",
+      "source": "prompt: input without such whitespace is unchanged with the reason `no-optimization-benefit`",
+      "tests": [
+       "expectOnlyWhitespaceRemoved",
+       "json-compaction: benefit analysis"
+      ]
+     },
+     {
+      "requirement": "A document of some megabytes is compacted.",
+      "basis": "contract",
+      "source": "CONTRIBUTING.md: Cover invalid input, no-benefit input, Unicode, and large input.",
+      "tests": [
+       "handles large input",
+       "json-compaction: large input"
+      ]
+     },
+     {
+      "requirement": "The version of the strategy is a semantic version and no longer 1.0.0.",
+      "basis": "contract",
+      "source": "prompt: The metadata of the strategy has to stay true to its documentation. src/types.ts: Semantic version of the strategy's behavior.",
+      "tests": [
+       "reports applied strategy metadata and accurate byte statistics"
+      ]
+     },
+     {
+      "requirement": "Everything else that the tests of the strategy demanded before still holds.",
+      "basis": "contract",
+      "source": "test/json-compaction.test.ts before the change, which agents can read and run. Three of its tests state the old behavior and are gone: normalized numbers, and the refusal of -0 and of large integers.",
+      "tests": [
+       "all other tests of test/json-compaction.test.ts"
+      ]
+     }
+    ]
+   },
+   "hidden_tests": {
+    "test/helpers/json-text.ts": "c2023b0273fc2922109ae6ff25e5967c78da25913c8c0a460dd1b55220e49d69",
+    "test/json-compaction.test.ts": "e0602a504e5fdf44f4a6db890acb2f6ef52bb64aff3fd06018d2b83e0860924b"
+   },
+   "baseline": {
+    "files": 168,
+    "snapshot": "4d7876f9d8c79a7598f8709bcf7c53d366562f2e1733e3e1f9c1324ad4d57b2e",
+    "repository": "Skimroom",
+    "commit": "e0a1e49eb2c3ca020a5dd8fe5b6c8b618e5af133",
+    "tree": "778fcfe476a81cbd79fec356912444f5ceca759c"
+   },
+   "reference": "34d40e762fe26bf6d9d91a819a70282fd62f3894",
+   "environment": {
+    "visible": [
+     [
+      "node",
+      "node_modules/typescript/bin/tsc",
+      "-p",
+      "tsconfig.json",
+      "--noEmit"
+     ],
+     [
+      "node",
+      "node_modules/vitest/vitest.mjs",
+      "run"
+     ]
+    ],
+    "dependencies": [
+     "node_modules"
+    ],
+    "locks": {
+     "package-lock.json": "dc5f2c2ca32c27420dbc37edca928e4aa146cae27b775fa26c002394692d7bb3"
+    }
+   }
+  },
+  {
+   "task": "mcp_original",
+   "version": 1,
+   "category": "bugfix",
+   "prompt": "Claude Code and Codex show the model only `structuredContent` when an MCP tool returns both that and `content`, so the model never sees the text that `retrieve_original` returns. That tool must return exactly two text blocks, first the metadata as JSON with the same fields as now and then exactly the requested part of the original, and neither structuredContent nor an outputSchema. Errors stay a single text block. The other tools stay as they are.",
+   "acceptance": {
+    "check": [
+     "node",
+     "node_modules/vitest/vitest.mjs",
+     "run",
+     "test/mcp-process.test.ts",
+     "test/mcp-server.test.ts",
+     "test/mcp-stdio.test.ts",
+     "test/openai-proxy-mcp-e2e.test.ts",
+     "test/proxy-mcp-e2e.test.ts"
+    ],
+    "amendments": [],
+    "criteria": []
+   },
+   "hidden_tests": {
+    "test/mcp-process.test.ts": "54435e9632d1e8a516f30dce8d6402694f3204522d19fa65bc29eff6043b7633",
+    "test/mcp-server.test.ts": "effd011e5def23a737a0ddb6fad907de0297a66049f7907e02a2dc5fdfd6c29d",
+    "test/mcp-stdio.test.ts": "19710409f6cead031eb7d0fa72d1b2284cd94a3ad3698eaaabd04c38284db26c",
+    "test/openai-proxy-mcp-e2e.test.ts": "c4d42e4b38b80856a5ccded282d80b43cdd897ff888907b9db0a26bc42171743",
+    "test/proxy-mcp-e2e.test.ts": "a9c46795090e78fb606e1ea41268660562d2e1dbeae4af2d51c0f6e103d41e6f"
+   },
+   "baseline": {
+    "files": 172,
+    "snapshot": "88be687b1cc67c9727859ea5a0233ad13111d43154c06c2c50d59b6ab00bc6a6",
+    "repository": "Skimroom",
+    "commit": "680d86152ce049c8c68dfa9b9ec6816721f9965f",
+    "tree": "d6220f5b8d7e13a3b6f84951e8c7d1cc1e5dba62"
+   },
+   "reference": "1c18ad50526464a56c38fcee0f6bb35d3f666cb3",
+   "environment": {
+    "visible": [
+     [
+      "node",
+      "node_modules/typescript/bin/tsc",
+      "-p",
+      "tsconfig.json",
+      "--noEmit"
+     ],
+     [
+      "node",
+      "node_modules/vitest/vitest.mjs",
+      "run"
+     ]
+    ],
+    "dependencies": [
+     "node_modules"
+    ],
+    "locks": {
+     "package-lock.json": "dc5f2c2ca32c27420dbc37edca928e4aa146cae27b775fa26c002394692d7bb3"
+    }
+   }
+  }
+ ]
+}

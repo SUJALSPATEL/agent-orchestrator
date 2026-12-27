@@ -41,6 +41,7 @@ from pydantic import (
     model_validator,
 )
 
+from . import specification
 from .suite import Material, Suite, Task, command, create_repository
 
 
@@ -705,7 +706,9 @@ def summary(attempts: list[Attempt]) -> str:
 def suite_hash(folder: Path) -> str:
     digest = hashlib.sha256()
     for file in sorted(folder.rglob("*")):
-        if file.is_file() and "__pycache__" not in file.parts:
+        # What is frozen there does not change what a suite asks for.
+        ignored = {"__pycache__", specification.FOLDER} & set(file.parts)
+        if file.is_file() and not ignored:
             content = file.read_bytes().replace(b"\r\n", b"\n")
             digest.update(f"{file.relative_to(folder).as_posix()}\0{len(content)}\0".encode())
             digest.update(content)
@@ -794,6 +797,10 @@ def main() -> None:
     checked = commands.add_parser("check", help="test the tasks of a suite; this is free")
     checked.add_argument("suite", type=Path, help="directory containing suite.toml")
     checked.add_argument("--jobs", type=int, default=2, help="tasks to check at once")
+    frozen = commands.add_parser("freeze", help="store the specification of a new version")
+    frozen.add_argument("suite", type=Path, help="directory containing suite.toml")
+    frozen.add_argument("--sources", type=Path, help="directory of your clones")
+    frozen.add_argument("--note", default="", help="what changed, and why")
     for command_parser in (run, checked):
         command_parser.add_argument("--task", action="append", help="only this task; repeatable")
         command_parser.add_argument("--sources", type=Path, help="directory of your clones")
@@ -808,6 +815,12 @@ def main() -> None:
         suite = Suite.read(args.suite)
     except (OSError, tomllib.TOMLDecodeError, ValidationError) as e:
         parser.error(f"cannot use this suite: {e}")
+    if args.action == "freeze":
+        try:
+            print(specification.freeze(args.suite, suite, args.sources, args.note))
+        except (OSError, RuntimeError, ValueError) as e:
+            parser.error(str(e))
+        return
     if args.task:
         suite.tasks = [task for task in suite.tasks if task.name in args.task]
         if len(suite.tasks) != len(set(args.task)):
