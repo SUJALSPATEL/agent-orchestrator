@@ -171,6 +171,7 @@ impl Driver<'_> {
         };
         let parts = serde_json::json!([
             env!("CARGO_PKG_VERSION"),
+            router_core::testing::READING,
             self.run.request.repo,
             tree,
             plan.setup,

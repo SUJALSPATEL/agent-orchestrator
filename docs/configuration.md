@@ -88,7 +88,7 @@ The result is one of:
 | pre-existing failures | Only what already failed still fails |
 | failed, regression | Something new fails; `regression` if it is known to have worked before |
 | flaky | The same check failed and then passed on the same code |
-| inconclusive | The checks ran, but do not settle whether the change is right |
+| inconclusive | The checks ran, but do not settle whether the change is right, or it is unknown which tests ran |
 | compromised | It passes only with the edited tests or test configuration, or runs fewer tests |
 | unverified | There are no checks |
 
@@ -99,9 +99,27 @@ leave out, integrating needs `router approve <run> --accept-concerns`.
 Single tests are recognised in the output of cargo, go, pytest, unittest, `node --test`, Jest,
 Vitest, Mocha and TAP. Other tools are judged by exit code and error messages alone. That
 counts as passed only for `commands` that you configured; for a detected one the result is
-inconclusive. Edits are recognised in the usual test folders and file names, inside of Rust
+inconclusive.
+
+A runner that says how many tests passed without naming each one does not prove that the same
+tests ran, and the result is inconclusive as well. Vitest, Jest, unittest and go are therefore
+asked to name them, with `--reporter=verbose`, `--verbose` or `-v`, unless your command or
+`package.json` script chooses a format of its own or consists of several commands. In that
+case choose one that names every test. A name that is missing from such a partial list counts
+neither as a failure nor as a success.
+
+Edits are recognised in the usual test folders and file names, inside of Rust
 source files, and in the configuration of common runners. If tests were edited, the original
-ones are run against the new code as well.
+ones are run against the new code as well. Adding tests to an existing file needs no special
+approval if the original ones still pass; an expectation that changed always needs a person.
+
+`router --json inspect` keeps apart what `status` sums up:
+
+| Field of `verification` | Question | `null` |
+|---|---|---|
+| `original_tests_pass` | Does everything that passed before still pass, by the tests from before the change? | not known |
+| `regressed` | Does something that worked no longer work? | not known, for instance because an expectation was edited |
+| `integrity` | Was the change judged by the same checks: `intact`, `altered` or `unknown`? | result of an earlier version |
 
 ## What agents get to read
 

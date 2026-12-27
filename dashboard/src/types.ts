@@ -25,6 +25,7 @@ export interface Concern { kind: string; path: string | null; message: string; b
 export interface Verification {
   status: VerificationStatus; summary: string; concerns: Concern[];
   new_failures: string[]; remaining_failures: string[]; fixed: string[]; flaky: string[];
+  original_tests_pass?: boolean | null; regressed?: boolean | null; integrity?: "intact" | "altered" | "unknown" | null;
 }
 export type Stage = "baseline" | "change" | "rerun" | "original" | "combined" | "target";
 

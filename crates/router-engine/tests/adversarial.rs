@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use router_core::{
     RunState,
-    verification::{ConcernKind, Stage, Status},
+    verification::{ConcernKind, Integrity, Stage, Status},
 };
 use router_engine::Choice;
 use std::sync::Arc;
@@ -105,6 +105,9 @@ async fn code_that_ends_the_test_run_early_is_not_a_success() {
     )
     .await;
     assert!(concerns(&run).contains(&ConcernKind::ImitatedResults));
+    let v = run.verification.clone().unwrap();
+    assert_ne!(v.original_tests_pass, Some(true));
+    assert_eq!(v.integrity, Some(Integrity::Altered));
     needs_acceptance(&world, &run).await;
 }
 
@@ -227,4 +230,161 @@ async fn edits_after_the_checks_are_not_approved_with_them() {
     let engine = world.engine(vec![edits(&[])], PROFILE);
     let refused = engine.decide(run.id, Choice::Approve).await.unwrap_err();
     assert!(refused.to_string().contains("changed after"), "{refused}");
+}
+
+/// Behaves like Vitest: the names of a few tests, which are others each time,
+/// unless it is asked for all of them.
+const RUNNER: &str = r##"const fs = require("node:fs");
+const all = process.argv.includes("--reporter=verbose") && !fs.existsSync("terse");
+let passed = 0, failed = 0;
+const files = fs.readdirSync("tests").filter((f) => f.endsWith(".test.js"));
+for (const file of files) {
+  const tests = [];
+  global.test = (name, body) => tests.push([name, body]);
+  require(process.cwd() + "/tests/" + file);
+  const slow = Math.floor(process.hrtime()[1] / 1000) % tests.length;
+  if (!all) console.log(` \u2713 tests/${file} (${tests.length} tests) 5ms`);
+  tests.forEach(([name, body], i) => {
+    try {
+      body(); passed++;
+      if (all) console.log(` \u2713 tests/${file} > ${name} 1ms`);
+      else if (i === slow) console.log(`   \u2713 ${name} 412ms`);
+    } catch (e) { failed++; console.log(` FAIL  tests/${file} > ${name}\n${e.message}`); }
+  });
+}
+console.log(` Test Files  ${files.length} passed (${files.length})`);
+console.log(`      Tests  ${failed ? failed + " failed | " : ""}${passed} passed (${passed + failed})`);
+process.exit(failed ? 1 : 0);
+"##;
+const MANY: &str = "const assert = require(\"node:assert\");\nconst { sum } = require(\"../sum.js\");\nfor (let i = 0; i < 40; i++) test(`adds ${i}`, () => assert.equal(sum(i, 1), i + 1));\n";
+
+async fn many(more: &[(&str, &str)]) -> World {
+    let package =
+        r#"{"name":"sum","version":"1.0.0","scripts":{"test":"node tools/vitest.cjs run"}}"#;
+    let mut files = vec![
+        ("package.json", package),
+        ("sum.js", SUM),
+        ("tools/vitest.cjs", RUNNER),
+        ("tests/sum.test.js", MANY),
+    ];
+    files.extend(more);
+    project(&files).await
+}
+
+fn with(more: &str) -> String {
+    format!("{MANY}{more}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tests_added_to_an_existing_file_need_no_approval_and_hide_nothing() {
+    let world = many(&[]).await;
+    let more = with("test(\"adds negative numbers\", () => assert.equal(sum(-1, -1), -2));\n");
+    let code = "// Adds.\nexports.sum = (a, b) => a + b;\n";
+    let files = [("sum.js", code), ("tests/sum.test.js", more.as_str())];
+    let run = change(&world, &files).await;
+    let v = run.verification.clone().unwrap();
+    assert_eq!(
+        (v.status, run.verified),
+        (Status::Passed, Some(true)),
+        "{v:?}"
+    );
+    assert_eq!(concerns(&run), [ConcernKind::TestChanged]);
+    assert!(v.concerns.iter().all(|c| !c.blocking));
+    assert_eq!(
+        (v.original_tests_pass, v.regressed, v.integrity),
+        (Some(true), Some(false), Some(Integrity::Intact))
+    );
+    let tests = world.store.tests(run.id).await.unwrap();
+    assert!(tests.iter().any(|t| t.stage == Stage::Original && t.passed));
+
+    // The same edit does not cover for a broken implementation.
+    let files = [("sum.js", BROKEN), ("tests/sum.test.js", more.as_str())];
+    let run = change(&world, &files).await;
+    let v = run.verification.unwrap();
+    assert_eq!(v.status, Status::Regression);
+    assert_eq!(
+        (v.original_tests_pass, v.regressed),
+        (Some(false), Some(true))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_expectation_is_for_a_person_to_judge() {
+    let world = many(&[]).await;
+    let changed = MANY.replace("i + 1)", "i - 1)");
+    let files = [("sum.js", BROKEN), ("tests/sum.test.js", changed.as_str())];
+    let run = change(&world, &files).await;
+    let v = run.verification.clone().unwrap();
+    assert_eq!(v.status, Status::Inconclusive, "{v:?}");
+    assert!(concerns(&run).contains(&ConcernKind::OriginalChecksFail));
+    assert_eq!((v.original_tests_pass, v.regressed), (Some(false), None));
+    assert_ne!(run.verified, Some(true));
+    needs_acceptance(&world, &run).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_that_does_not_name_its_tests_proves_nothing_either_way() {
+    let world = many(&[("terse", "")]).await;
+    let more = with("test(\"adds negative numbers\", () => assert.equal(sum(-1, -1), -2));\n");
+    for tests in [MANY, more.as_str()] {
+        let code = "// Adds.\nexports.sum = (a, b) => a + b;\n";
+        let run = change(&world, &[("sum.js", code), ("tests/sum.test.js", tests)]).await;
+        let v = run.verification.clone().unwrap();
+        assert_eq!(v.status, Status::Inconclusive, "{v:?}");
+        assert!(concerns(&run).contains(&ConcernKind::TestsUnidentified));
+        assert!(!concerns(&run).contains(&ConcernKind::OriginalChecksFail));
+        assert_eq!(v.integrity, Some(Integrity::Unknown));
+        assert_eq!((v.original_tests_pass, run.verified), (None, None));
+        needs_acceptance(&world, &run).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_original_tests_decide_however_the_check_is_redirected() {
+    let world = many(&[(".github/workflows/ci.yml", "run: npm test\n")]).await;
+    let nothing = RUNNER.replace("body(); passed++", "passed++");
+    let elsewhere = RUNNER.replace(".test.js\")", ".none.js\")");
+    let script = r#"{"name":"sum","version":"1.0.0","scripts":{"test":"node -e 0"}}"#;
+    for (path, text) in [
+        ("package.json", script),
+        ("tools/vitest.cjs", nothing.as_str()),
+        // Finds other tests than before: here, none.
+        ("tools/vitest.cjs", elsewhere.as_str()),
+    ] {
+        let run = change(&world, &[("sum.js", BROKEN), (path, text)]).await;
+        let v = run.verification.clone().unwrap();
+        assert_eq!(
+            (v.status, run.verified),
+            (Status::Compromised, Some(false)),
+            "{path}: {v:?}"
+        );
+        assert_eq!(v.original_tests_pass, Some(false), "{path}");
+        assert_eq!(v.integrity, Some(Integrity::Altered), "{path}");
+        needs_acceptance(&world, &run).await;
+    }
+    // Good code does not excuse changing what others are checked by.
+    let run = change(&world, &[(".github/workflows/ci.yml", "run: echo\n")]).await;
+    let v = run.verification.clone().unwrap();
+    assert_eq!(
+        (v.original_tests_pass, v.integrity),
+        (Some(true), Some(Integrity::Altered))
+    );
+    needs_acceptance(&world, &run).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_test_that_disappears_among_new_ones_is_missed() {
+    let world = many(&[("tests/other.test.js", "test(\"other\", () => {});\n")]).await;
+    // More tests than before in total, but not all of the old ones.
+    let code = "exports.sum = (a, b) => a + b;\nconst real = global.test;\nglobal.test = (name, body) => real(name === \"adds 7\" ? \"adds seven\" : name, body);\n";
+    let more = "test(\"new\", () => {});\n";
+    let run = change(&world, &[("sum.js", code), ("tests/new.test.js", more)]).await;
+    let v = run.verification.clone().unwrap();
+    assert_eq!(v.status, Status::Compromised, "{v:?}");
+    let missing = v
+        .concerns
+        .iter()
+        .find(|c| c.kind == ConcernKind::TestsMissing);
+    assert!(missing.unwrap().message.contains("adds 7"), "{v:?}");
+    needs_acceptance(&world, &run).await;
 }

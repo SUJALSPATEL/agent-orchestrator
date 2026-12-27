@@ -247,9 +247,11 @@ pub async fn decide(engine: &Engine, id: uuid::Uuid, choice: Choice) -> router_c
 pub const PROFILE: &str = "[verify]\nautodetect = true\nbaseline = true\n[profiles.test]\nplan = \"never\"\nreview = \"never\"\nmax_repairs = 0\n";
 
 /// An agent that writes these files, or deletes those without content.
-pub fn edits(files: &'static [(&'static str, &'static str)]) -> Arc<Scripted> {
+pub fn edits(files: &[(&str, &str)]) -> Arc<Scripted> {
+    let own = |(name, text): &(&str, &str)| (name.to_string(), text.to_string());
+    let files: Vec<_> = files.iter().map(own).collect();
     Arc::new(scripted(move |task, _| {
-        for (name, text) in files {
+        for (name, text) in &files {
             let path = task.cwd.join(name);
             if text.is_empty() {
                 std::fs::remove_file(path).unwrap();
@@ -262,7 +264,7 @@ pub fn edits(files: &'static [(&'static str, &'static str)]) -> Arc<Scripted> {
     }))
 }
 
-pub async fn change(world: &World, files: &'static [(&'static str, &'static str)]) -> RunRecord {
+pub async fn change(world: &World, files: &[(&str, &str)]) -> RunRecord {
     let engine = world.engine(vec![edits(files)], PROFILE);
     world.run(&engine, world.request("Add pagination")).await
 }

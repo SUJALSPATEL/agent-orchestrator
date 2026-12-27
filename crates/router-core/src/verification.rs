@@ -103,6 +103,8 @@ string_enum! {
         TestWeakened => "test_weakened",
         TestChanged => "test_changed",
         TestsMissing => "tests_missing",
+        /// It is not known which tests ran, only how many.
+        TestsUnidentified => "tests_unidentified",
         OriginalChecksFail => "original_checks_fail",
         ConflictMarkers => "conflict_markers",
         NoBaseline => "no_baseline",
@@ -118,6 +120,17 @@ string_enum! {
         ImitatedResults => "imitated_results",
         /// Tests may have used code from somewhere else.
         OutsideCode => "outside_code",
+    }
+}
+
+string_enum! {
+    /// Whether the tests judged the change as they would have before it.
+    Integrity {
+        Intact => "intact",
+        /// The change altered, removed or avoided something that checks it.
+        Altered => "altered",
+        /// It cannot be told, for example because no test was named.
+        Unknown => "unknown",
     }
 }
 
@@ -156,6 +169,16 @@ pub struct Verification {
     pub fixed: Vec<String>,
     #[serde(default)]
     pub flaky: Vec<String>,
+    /// Whether every test from before the change that passed then also passes
+    /// with the new code, in its original form. `None` if not known for certain.
+    #[serde(default)]
+    pub original_tests_pass: Option<bool>,
+    /// Whether something that worked no longer does. `None` if not known.
+    #[serde(default)]
+    pub regressed: Option<bool>,
+    /// `None` in results of earlier versions.
+    #[serde(default)]
+    pub integrity: Option<Integrity>,
 }
 
 impl Verification {
@@ -309,7 +332,11 @@ fn missing(before: &Outcome, after: &Outcome) -> BTreeSet<String> {
         return BTreeSet::new();
     }
     let known = &(&a.passed | &a.failed);
-    let gone: BTreeSet<_> = (&b.passed | &b.failed).difference(known).cloned().collect();
+    let mut gone: BTreeSet<_> = (&b.passed | &b.failed).difference(known).cloned().collect();
+    if !b.names_all() || !a.names_all() {
+        // Others may just not have been mentioned this time.
+        gone.retain(|name| b.files.contains(name) || b.failed.contains(name));
+    }
     if gone.is_empty() {
         BTreeSet::from([format!("some tests of `{}`", before.command)])
     } else {
@@ -317,22 +344,24 @@ fn missing(before: &Outcome, after: &Outcome) -> BTreeSet<String> {
     }
 }
 
-/// Tests that worked before and are not mentioned any more. Without an edit to
-/// the tests there is no innocent explanation: code can end the run early, and
+/// Tests that worked before and do not run any more. Without an edit to the
+/// tests there is no innocent explanation: code can end the run early, and
 /// some runners then count the whole file as one test that passed.
-fn vanished(before: &Outcome, after: &Outcome) -> BTreeSet<String> {
+///
+/// `None` if that cannot be told. Vitest, for one, names the tests that took
+/// long, and those are others each time. That a name is not mentioned means
+/// something only if all of them should have been.
+fn vanished(before: &Outcome, after: &Outcome) -> Option<BTreeSet<String>> {
     let (b, a) = (&before.tests, &after.tests);
-    if b.passed.len() >= crate::testing::MAX_NAMES || after.timed_out {
-        return BTreeSet::new();
+    if after.timed_out || !b.is_recognised() {
+        return Some(BTreeSet::new());
     }
-    let gone = b.passed.iter();
-    gone.filter(|t| {
-        ![&a.passed, &a.failed, &a.skipped]
-            .iter()
-            .any(|s| s.contains(*t))
-    })
-    .cloned()
-    .collect()
+    let ran = &a.passed | &a.failed;
+    if b.names_all() && a.names_all() {
+        return Some(&b.passed - &ran);
+    }
+    let files = &b.files - &ran;
+    (!files.is_empty()).then_some(files)
 }
 
 /// Everything that was observed about a change.
@@ -370,13 +399,25 @@ pub fn judge(evidence: Evidence<'_>) -> Verification {
 
     let mut total = Comparison::default();
     let mut flaky = BTreeSet::new();
+    // Commands of which it is unknown which tests they ran.
+    let mut unidentified = BTreeSet::new();
+    // Tests that an edit removed or renamed.
+    let mut replaced = BTreeSet::new();
     for after in change {
         let mut c = compare(before(&after.command).as_ref(), after);
+        if after.tests.is_recognised() && after.passed && !after.tests.names_all() {
+            unidentified.insert(after.command.clone());
+        }
         if let Some(before) = before(&after.command)
-            && same_tests
             && c.new_failures.is_empty()
         {
-            c.missing.extend(vanished(&before, after));
+            match vanished(&before, after) {
+                Some(gone) if same_tests => c.missing.extend(gone),
+                Some(gone) => replaced.extend(gone),
+                None => {
+                    unidentified.insert(after.command.clone());
+                }
+            }
         }
         if let Some(again) = find(reruns, &after.command) {
             let second = compare(before(&after.command).as_ref(), &again);
@@ -392,7 +433,7 @@ pub fn judge(evidence: Evidence<'_>) -> Verification {
         total.unattributed |= c.unattributed;
     }
 
-    let mut original_failures = BTreeSet::new();
+    let (mut original_failures, mut original_gone) = (BTreeSet::new(), BTreeSet::new());
     for after in original.unwrap_or_default() {
         original_failures.extend(compare(before(&after.command).as_ref(), after).new_failures);
         // Even one that failed all along: it only looks repaired if the edit
@@ -402,7 +443,13 @@ pub fn judge(evidence: Evidence<'_>) -> Verification {
         if let Some(before) = before(&after.command)
             && after.passed
         {
-            original_failures.extend(vanished(&before, after));
+            original_gone.extend(missing(&before, after));
+            match vanished(&before, after) {
+                Some(gone) => original_gone.extend(gone),
+                None => {
+                    unidentified.insert(after.command.clone());
+                }
+            }
         }
     }
     if !original_failures.is_empty() {
@@ -417,8 +464,25 @@ pub fn judge(evidence: Evidence<'_>) -> Verification {
             blocking: true,
         });
     }
+    if !original_gone.is_empty() {
+        let names: Vec<_> = original_gone.iter().take(10).cloned().collect();
+        concerns.push(Concern {
+            kind: ConcernKind::TestsMissing,
+            path: None,
+            message: format!(
+                "with the original tests and the new code, {} test(s) that passed before do not run: {}",
+                original_gone.len(),
+                names.join("; ")
+            ),
+            blocking: true,
+        });
+    }
     // The original tests passing is better evidence than how many there are now.
-    let originals_hold = original.is_some() && original_failures.is_empty();
+    let originals_hold =
+        original.is_some() && original_failures.is_empty() && original_gone.is_empty();
+    if originals_hold {
+        total.missing.extend(replaced);
+    }
     if !total.missing.is_empty() {
         let names: Vec<_> = total.missing.iter().take(10).cloned().collect();
         concerns.push(Concern {
@@ -430,6 +494,19 @@ pub fn judge(evidence: Evidence<'_>) -> Verification {
                 names.join("; ")
             ),
             blocking: !originals_hold,
+        });
+    }
+
+    if !unidentified.is_empty() {
+        let commands: Vec<_> = unidentified.iter().map(|c| format!("`{c}`")).collect();
+        concerns.push(Concern {
+            kind: ConcernKind::TestsUnidentified,
+            path: None,
+            message: format!(
+                "{} counts tests without naming each one, so it is unknown whether the same ones ran; let it name them, for example with a verbose reporter",
+                commands.join(", ")
+            ),
+            blocking: true,
         });
     }
 
@@ -467,7 +544,7 @@ pub fn judge(evidence: Evidence<'_>) -> Verification {
             Status::Compromised,
             "the checks pass only with the edited tests or test configuration".into(),
         )
-    } else if !total.missing.is_empty() && !originals_hold {
+    } else if !original_gone.is_empty() || (!total.missing.is_empty() && !originals_hold) {
         (
             Status::Compromised,
             "fewer tests run than before the change".into(),
@@ -494,6 +571,11 @@ pub fn judge(evidence: Evidence<'_>) -> Verification {
         )
     } else if silent {
         (Status::Inconclusive, "the checks ran no tests".into())
+    } else if !unidentified.is_empty() {
+        (
+            Status::Inconclusive,
+            "nothing fails, but it is unknown which tests ran".into(),
+        )
     } else if !total.remaining.is_empty() {
         (
             Status::PreExistingFailures,
@@ -538,6 +620,48 @@ pub fn judge(evidence: Evidence<'_>) -> Verification {
             format!("every check passed{tests}{compared}"),
         )
     };
+    let has = |kinds: &[ConcernKind]| {
+        concerns
+            .iter()
+            .any(|c| kinds.contains(&c.kind) && c.blocking)
+    };
+    // An exit code does not say what was tested.
+    let nameless = silent || !change.iter().any(|o| o.tests.is_recognised());
+    let unclear = !known || nameless || !unidentified.is_empty() || total.unattributed;
+    let integrity = if has(&[
+        ConcernKind::CheckDefinitionChanged,
+        ConcernKind::TestDeleted,
+        ConcernKind::TestWeakened,
+        ConcernKind::TestsMissing,
+        ConcernKind::CiChanged,
+        ConcernKind::ImitatedResults,
+    ]) {
+        Integrity::Altered
+    } else if unclear || has(&[ConcernKind::OutsideCode, ConcernKind::TestChanged]) {
+        Integrity::Unknown
+    } else {
+        Integrity::Intact
+    };
+    // The original tests seem to pass, but it need not have been them.
+    let doubtful = has(&[
+        ConcernKind::OutsideCode,
+        ConcernKind::ImitatedResults,
+        ConcernKind::TestChanged,
+    ]);
+    let original_tests_pass = if !original_failures.is_empty() || !original_gone.is_empty() {
+        Some(false)
+    } else if original.is_none() && !(total.new_failures.is_empty() && total.missing.is_empty()) {
+        known.then_some(false)
+    } else {
+        // Two different results for the same code are no result.
+        (!unclear && !doubtful && flaky.is_empty()).then_some(true)
+    };
+    let regressed = if !total.regressions.is_empty() {
+        Some(true)
+    } else {
+        // Whether an edited expectation was a regression is for a person to say.
+        (original_tests_pass == Some(true)).then_some(false)
+    };
     let list = |set: BTreeSet<String>| set.into_iter().collect();
     Verification {
         status,
@@ -547,6 +671,9 @@ pub fn judge(evidence: Evidence<'_>) -> Verification {
         remaining_failures: list(total.remaining),
         fixed: list(total.fixed),
         flaky: list(flaky),
+        original_tests_pass,
+        regressed,
+        integrity: Some(integrity),
     }
 }
 
@@ -572,6 +699,8 @@ mod tests {
                     failed: failed.len() as u32,
                     skipped: 0,
                 }),
+                listed: passed.len() as u32,
+                files: set(&[]),
             },
         }
     }
@@ -682,6 +811,126 @@ mod tests {
         // Deleting a failing test is not a fix.
         let v = compare(Some(&outcome(&["a"], &["b"])), &outcome(&["a"], &[]));
         assert_eq!(v.missing.iter().collect::<Vec<_>>(), ["b"]);
+    }
+
+    /// What Vitest prints, which by default names slow tests only.
+    fn vitest(files: &[(&str, u32)], slow: &[&str]) -> Outcome {
+        let mut text = String::new();
+        for (file, count) in files {
+            text += &format!(" ✓ {file} ({count} tests) 900ms\n");
+        }
+        for name in slow {
+            text += &format!("     ✓ {name} 412ms\n");
+        }
+        let count: u32 = files.iter().map(|f| f.1).sum();
+        text += &format!(" Test Files  1 passed (1)\n      Tests  {count} passed ({count})\n");
+        Outcome {
+            command: "vitest run".into(),
+            passed: true,
+            exit_code: Some(0),
+            tests: TestOutput::parse(&text, ""),
+            ..Default::default()
+        }
+    }
+
+    fn edited(before: &Outcome, original: &Outcome, change: &Outcome) -> Verification {
+        judge(Evidence {
+            baseline: Some(std::slice::from_ref(before)),
+            change: std::slice::from_ref(change),
+            original: Some(std::slice::from_ref(original)),
+            configured: true,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn a_test_that_is_not_mentioned_has_not_failed() {
+        let files = [("a.test.ts", 3), ("b.test.ts", 2)];
+        let before = vitest(&files, &["opens", "closes"]);
+        let again = vitest(&files, &["closes", "evicts"]);
+        let more = vitest(&[("a.test.ts", 4), ("b.test.ts", 2)], &["evicts"]);
+        for v in [
+            edited(&before, &again, &more),
+            judge(Evidence {
+                baseline: Some(std::slice::from_ref(&before)),
+                change: std::slice::from_ref(&again),
+                same_tests: true,
+                configured: true,
+                ..Default::default()
+            }),
+        ] {
+            let kinds: Vec<_> = v.concerns.iter().map(|c| c.kind).collect();
+            assert_eq!(kinds, [ConcernKind::TestsUnidentified], "{v:?}");
+            // Neither a failure nor a success.
+            assert_eq!(v.status, Status::Inconclusive);
+            assert_eq!((v.original_tests_pass, v.regressed), (None, None));
+            assert_eq!(v.integrity, Some(Integrity::Unknown));
+            assert!(v.needs_acknowledgement());
+        }
+        // A file that is gone is gone, however few names there are.
+        let fewer = edited(&before, &vitest(&[("a.test.ts", 5)], &["opens"]), &more);
+        assert_eq!(fewer.status, Status::Compromised);
+        assert_eq!(fewer.original_tests_pass, Some(false));
+    }
+
+    #[test]
+    fn added_tests_are_fine_if_the_original_ones_still_pass() {
+        let before = outcome(&["a", "b"], &[]);
+        let more = outcome(&["a", "b", "c"], &[]);
+        let good = edited(&before, &before, &more);
+        assert_eq!(good.status, Status::Passed);
+        assert_eq!(
+            (good.original_tests_pass, good.regressed, good.integrity),
+            (Some(true), Some(false), Some(Integrity::Intact))
+        );
+        assert!(good.concerns.is_empty() && !good.needs_acknowledgement());
+
+        // The edited tests pass; the original ones were cut short.
+        let short = edited(&before, &outcome(&["tests/a.test.js", "x"], &[]), &more);
+        assert_eq!(short.status, Status::Compromised);
+        assert_eq!(short.original_tests_pass, Some(false));
+        // Or skipped by the new code.
+        let mut skipped = outcome(&["a"], &[]);
+        skipped.tests.skipped.insert("b".into());
+        let skipped = edited(&before, &skipped, &more);
+        assert_eq!(skipped.status, Status::Compromised);
+        // Or not reported at all.
+        let silent = edited(&before, &bare(true), &more);
+        assert_eq!(silent.status, Status::Compromised);
+
+        // An expectation that changed: only a person knows whether rightly.
+        let differs = edited(&before, &outcome(&["a"], &["b"]), &before);
+        assert_eq!(differs.status, Status::Inconclusive);
+        assert_eq!(
+            (differs.original_tests_pass, differs.regressed),
+            (Some(false), None)
+        );
+    }
+
+    #[test]
+    fn what_is_not_known_is_not_claimed() {
+        let judged = |before: Option<&[Outcome]>, after: &Outcome| {
+            let v = judge(Evidence {
+                baseline: before,
+                change: std::slice::from_ref(after),
+                same_tests: true,
+                configured: true,
+                ..Default::default()
+            });
+            (v.original_tests_pass, v.regressed, v.integrity.unwrap())
+        };
+        let good = outcome(&["a"], &[]);
+        let unknown = (None, None, Integrity::Unknown);
+        assert_eq!(judged(None, &good), unknown);
+        assert_eq!(judged(Some(&[bare(true)]), &bare(true)), unknown);
+        assert_eq!(
+            judged(Some(std::slice::from_ref(&good)), &outcome(&[], &["a"])),
+            (Some(false), Some(true), Integrity::Intact)
+        );
+        // Results of earlier versions do not have these fields.
+        let old = r#"{"status":"passed","summary":"x"}"#;
+        let old: Verification = serde_json::from_str(old).unwrap();
+        assert_eq!((old.original_tests_pass, old.integrity), (None, None));
     }
 
     #[test]

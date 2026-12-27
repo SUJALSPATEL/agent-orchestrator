@@ -291,6 +291,9 @@ mod tests {
         };
         assert!(assess(&facts).needs_review);
         let unclear = Verification {
+            original_tests_pass: None,
+            regressed: None,
+            integrity: None,
             status: Status::Inconclusive,
             summary: String::new(),
             concerns: vec![],

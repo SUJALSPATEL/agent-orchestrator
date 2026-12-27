@@ -3,10 +3,14 @@
 //! was tested".
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+
+/// Changes whenever the same output is read differently, so that results stored
+/// by another version are not compared with new ones.
+pub const READING: u32 = 2;
 
 /// Beyond this many names only the totals are compared.
-pub const MAX_NAMES: usize = 5000;
+pub const MAX_NAMES: usize = 20_000;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Totals {
@@ -36,6 +40,11 @@ pub struct TestOutput {
     pub skipped: BTreeSet<String>,
     /// `None` when no known runner's summary was found.
     pub totals: Option<Totals>,
+    /// How many of the passed tests were named one by one. Some runners name
+    /// only files, or only slow tests, which differ from one run to the next.
+    pub listed: u32,
+    /// Files or packages of which only the combined result is given.
+    pub files: BTreeSet<String>,
 }
 
 impl TestOutput {
@@ -45,10 +54,26 @@ impl TestOutput {
         for line in stdout.lines().chain(stderr.lines()) {
             lines.read(&without_colour(line), &mut out);
         }
+        out.listed = lines.listed();
         out.totals = lines.totals();
         // A name can be listed again in a summary of failures.
         out.passed.retain(|name| !out.failed.contains(name));
         out
+    }
+
+    /// Whether every test that passed is known by name, so that one missing
+    /// from `passed` did not pass.
+    pub fn names_all(&self) -> bool {
+        self.passed.len() < MAX_NAMES
+            && match self.totals {
+                Some(totals) => self.listed >= totals.passed,
+                None => self.listed > 0,
+            }
+    }
+
+    /// Whether this is the output of a test runner at all.
+    pub fn is_recognised(&self) -> bool {
+        self.totals.is_some() || !(self.passed.is_empty() && self.failed.is_empty())
     }
 
     fn note(set: &mut BTreeSet<String>, name: &str) {
@@ -67,9 +92,34 @@ struct Lines {
     /// unittest prints how many ran before saying how many of them failed.
     unittest_ran: Option<u32>,
     unittest_bad: Totals,
+    listed: u32,
+    /// How often each name passed: names need not be unique.
+    seen: HashMap<String, u32>,
+    /// unittest names a test before it runs; what the test prints comes
+    /// between that and the result.
+    started: Option<String>,
+    /// Lines like "✓ Cart (3)": a group in Vitest, elsewhere a test.
+    numbered: u32,
+    vitest: bool,
 }
 
 impl Lines {
+    fn listed(&self) -> u32 {
+        self.listed + if self.vitest { 0 } else { self.numbered }
+    }
+
+    /// Notes a test that is named by itself. The second one of the same name
+    /// is a different test, and it has to be noticed if it goes missing.
+    fn pass(&mut self, out: &mut TestOutput, name: &str) {
+        self.listed += 1;
+        let count = self.seen.entry(name.trim().to_string()).or_default();
+        *count += 1;
+        match *count {
+            1 => TestOutput::note(&mut out.passed, name),
+            n => TestOutput::note(&mut out.passed, &format!("{} [{n}]", name.trim())),
+        }
+    }
+
     fn totals(self) -> Option<Totals> {
         let unittest = self.unittest_ran.map(|ran| Totals {
             passed: ran.saturating_sub(self.unittest_bad.failed + self.unittest_bad.skipped),
@@ -93,7 +143,7 @@ impl Lines {
         self.pytest(text, out);
         self.javascript(text, out);
         self.unittest(text, out);
-        go(line, out);
+        self.go(line, out);
     }
 
     fn cargo(&mut self, text: &str, out: &mut TestOutput) {
@@ -105,7 +155,7 @@ impl Lines {
         {
             let name = name.trim_end_matches(" - should panic");
             match end.split([' ', ',']).next().unwrap_or_default() {
-                "ok" => TestOutput::note(&mut out.passed, name),
+                "ok" => self.pass(out, name),
                 "FAILED" => TestOutput::note(&mut out.failed, name),
                 "ignored" => TestOutput::note(&mut out.skipped, name),
                 _ => {}
@@ -119,12 +169,12 @@ impl Lines {
                 && (rest.contains("::")
                     || rest.split(" - ").next().is_some_and(|p| p.ends_with(".py")))
             {
-                let set = if good {
-                    &mut out.passed
+                let name = rest.split(" - ").next().unwrap_or(rest);
+                if good {
+                    self.pass(out, name);
                 } else {
-                    &mut out.failed
-                };
-                TestOutput::note(set, rest.split(" - ").next().unwrap_or(rest));
+                    TestOutput::note(&mut out.failed, name);
+                }
             }
         }
         // "=== 1 failed, 2 passed in 0.12s ===", with or without the bars.
@@ -159,6 +209,7 @@ impl Lines {
             }
             return;
         }
+        self.vitest |= text.starts_with("Test Files ");
         // Jest and Vitest: "Tests:  1 failed, 2 passed, 3 total" and
         // "Tests  1 failed | 2 passed (3)".
         if let Some(rest) = text.strip_prefix("Tests")
@@ -183,7 +234,6 @@ impl Lines {
             return;
         }
         for (marks, set) in [
-            (["✔ ", "✓ ", "√ "], &mut out.passed),
             (["✖ ", "✕ ", "× "], &mut out.failed),
             (["﹣ ", "○ ", "↓ "], &mut out.skipped),
         ] {
@@ -193,6 +243,23 @@ impl Lines {
                 }
                 return;
             }
+        }
+        if let Some(rest) = ["✔ ", "✓ ", "√ "].iter().find_map(|m| text.strip_prefix(m)) {
+            let name = without_timing(rest);
+            match group(rest) {
+                _ if rest.ends_with(':') => {}
+                Some(Group::File) => {
+                    TestOutput::note(&mut out.passed, name);
+                    TestOutput::note(&mut out.files, name);
+                }
+                // Vitest gives the path only with individual tests.
+                Some(Group::Numbered) if !rest.contains(" > ") => {
+                    TestOutput::note(&mut out.passed, name);
+                    self.numbered += 1;
+                }
+                _ => self.pass(out, name),
+            }
+            return;
         }
         if let Some(name) = text.strip_prefix("● ").filter(|n| n.contains(" › ")) {
             TestOutput::note(&mut out.failed, name);
@@ -205,18 +272,23 @@ impl Lines {
             && name.contains('.')
         {
             TestOutput::note(&mut out.passed, without_timing(name));
+            TestOutput::note(&mut out.files, without_timing(name));
         }
         // TAP: "ok 1 - name" and "not ok 1 - name".
-        let (set, rest) = match (text.strip_prefix("not ok "), text.strip_prefix("ok ")) {
-            (Some(rest), _) => (&mut out.failed, rest),
-            (_, Some(rest)) if rest.contains("# SKIP") => (&mut out.skipped, rest),
-            (_, Some(rest)) => (&mut out.passed, rest),
+        let (good, rest) = match (text.strip_prefix("not ok "), text.strip_prefix("ok ")) {
+            (Some(rest), _) => (false, rest),
+            (_, Some(rest)) => (true, rest),
             _ => return,
         };
         if let Some((number, name)) = rest.split_once(" - ")
             && number.parse::<u32>().is_ok()
         {
-            TestOutput::note(set, name.split(" # ").next().unwrap_or(name));
+            let title = name.split(" # ").next().unwrap_or(name);
+            match good {
+                true if rest.contains("# SKIP") => TestOutput::note(&mut out.skipped, title),
+                true => self.pass(out, title),
+                false => TestOutput::note(&mut out.failed, title),
+            }
         }
     }
 
@@ -227,6 +299,22 @@ impl Lines {
             && let Ok(count) = count.parse::<u32>()
         {
             self.unittest_ran = Some(self.unittest_ran.unwrap_or(0) + count);
+        }
+        // With `-v`: "test_x (tests.test_a.Sums.test_x) ... ok". Failures are
+        // named again below.
+        let (name, end) = match text.split_once(" ...") {
+            Some((name, end)) if !text.starts_with("test ") => (name, end.trim()),
+            _ => ("", text),
+        };
+        if !name.is_empty() {
+            self.started = Some(name.to_string());
+        }
+        if end == "ok" {
+            if let Some(name) = self.started.take() {
+                self.pass(out, &name);
+            }
+        } else if !name.is_empty() && end.starts_with("skipped ") {
+            TestOutput::note(&mut out.skipped, name);
         }
         let name = ["FAIL: ", "ERROR: "]
             .iter()
@@ -272,25 +360,51 @@ impl Lines {
             });
         }
     }
+
+    /// Go reports packages, and without `-v` only those tests that fail.
+    fn go(&mut self, line: &str, out: &mut TestOutput) {
+        let mut fields = line.split('\t').map(str::trim);
+        match (fields.next(), fields.next()) {
+            (Some("ok"), Some(package)) if !line.contains("[no tests to run]") => {
+                TestOutput::note(&mut out.passed, package);
+                TestOutput::note(&mut out.files, package);
+            }
+            (Some("FAIL"), Some(package)) => TestOutput::note(&mut out.failed, package),
+            _ => {}
+        }
+        let text = line.trim();
+        if let Some(name) = text.strip_prefix("--- FAIL: ") {
+            TestOutput::note(&mut out.failed, without_timing(name));
+        } else if let Some(name) = text.strip_prefix("--- PASS: ") {
+            self.pass(out, without_timing(name));
+        }
+    }
 }
 
-/// Go reports packages, and individual tests only when they fail.
-fn go(line: &str, out: &mut TestOutput) {
-    let mut fields = line.split('\t').map(str::trim);
-    match (fields.next(), fields.next()) {
-        (Some("ok"), Some(package)) if !line.contains("[no tests to run]") => {
-            TestOutput::note(&mut out.passed, package);
-        }
-        (Some("FAIL"), Some(package)) => TestOutput::note(&mut out.failed, package),
-        _ => {}
+enum Group {
+    /// "src/cart.test.ts (3 tests) 5ms"
+    File,
+    /// "Cart (3)"
+    Numbered,
+}
+
+/// Whether a line with a tick stands for several tests.
+fn group(rest: &str) -> Option<Group> {
+    let mut rest = rest.trim();
+    // "(0.5ms)" and "(3 ms)" are durations; "5ms" may follow the count.
+    if let Some((before, last)) = rest.rsplit_once(' ')
+        && !last.ends_with(')')
+        && last.starts_with(|c: char| c.is_ascii_digit())
+    {
+        rest = before.trim_end();
     }
-    for (prefix, set) in [
-        ("--- FAIL: ", &mut out.failed),
-        ("--- PASS: ", &mut out.passed),
-    ] {
-        if let Some(name) = line.trim().strip_prefix(prefix) {
-            TestOutput::note(set, without_timing(name));
-        }
+    let (_, count) = rest.strip_suffix(')')?.rsplit_once(" (")?;
+    let (number, word) = count.split_once(' ').unwrap_or((count, ""));
+    number.parse::<u32>().ok()?;
+    match word {
+        "" => Some(Group::Numbered),
+        _ if word.starts_with("test") => Some(Group::File),
+        _ => None,
     }
 }
 
@@ -300,6 +414,10 @@ fn without_timing(name: &str) -> &str {
     let mut name = name.trim();
     loop {
         let before = name;
+        // Vitest: "adds 5ms (retry x1)".
+        if let Some((rest, _)) = name.rsplit_once(" (retry x") {
+            name = rest.trim_end();
+        }
         if let Some((rest, last)) = name.rsplit_once(' ') {
             let number = last.trim_end_matches("ms").trim_end_matches('s');
             if number.len() < last.len() && number.parse::<f64>().is_ok() {
@@ -405,6 +523,39 @@ mod tests {
             &["test_y (t.T.test_y)"],
             (1, 1, 1),
         );
+    }
+
+    #[test]
+    fn it_is_known_whether_every_test_was_named() {
+        let read = |text: &str| TestOutput::parse(text, "");
+        let vitest = " ✓ test/store.test.ts (3 tests) 900ms\n   ✓ Store (3)\n     ✓ evicts old entries 422ms\n";
+        let end = " Test Files  1 passed (1)\n      Tests  3 passed (3)";
+        for (text, all) in [
+            // Vitest names slow tests only, unless it is told otherwise.
+            (format!("{vitest}{end}"), false),
+            (
+                format!(" ✓ test/a.test.ts > Store > a 1ms\n ✓ test/a.test.ts > Store > b (2)\n ✓ test/a.test.ts > c 400ms\n{end}"),
+                true,
+            ),
+            ("PASS src/a.test.js\nTests:       2 passed, 2 total".into(), false),
+            ("PASS src/a.test.js\n  ✓ adds (3 ms)\n  ✓ page (2)\nTests:       2 passed, 2 total".into(), true),
+            ("✔ adds (0.5ms)\n✔ page (2) (1.5ms)\nℹ pass 2\nℹ fail 0".into(), true),
+            ("test a ... ok\ntest a ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored".into(), true),
+            ("Ran 3 tests in 0.001s\n\nOK".into(), false),
+            ("test_x (t.T.test_x) ... ok\ntest_y (t.T.test_y)\nSays what it does. ... ok\ntest_z (t.T.test_z) ... skipped 'no'\nRan 3 tests in 0.001s\n\nOK (skipped=1)".into(), true),
+            ("test_x (t.T.test_x) ... what it prints\nok\nRan 1 test in 0.001s\n\nOK".into(), true),
+            ("PASSED t.py::a\n==== 2 passed in 0.05s ====".into(), false),
+            ("ok  \texample.com/a\t0.1s".into(), false),
+            ("--- PASS: TestSum (0.00s)\nok  \texample.com/a\t0.1s".into(), true),
+            ("done".into(), false),
+        ] {
+            assert_eq!(read(&text).names_all(), all, "{text}");
+        }
+        // Two tests of the same name are two tests.
+        let twice = read("test a ... ok\ntest a ... ok\ntest result: ok. 2 passed; 0 failed");
+        assert_eq!(twice.passed.len(), 2);
+        let files = read(&format!("{vitest}{end}")).files;
+        assert_eq!(files.iter().collect::<Vec<_>>(), ["test/store.test.ts"]);
     }
 
     #[test]

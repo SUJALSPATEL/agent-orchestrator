@@ -129,13 +129,14 @@ pub async fn run(
         .split_first()
         .ok_or_else(|| ProcessError::NotFound(String::new()))?;
     let mut spec = ProcessSpec::new(program, root);
+    let naming = naming(root, command);
     // Test names are read from the output; the caller stores less of it.
     spec.keep_output = 4 * 1024 * 1024;
     let paths = python_paths(root);
     if !paths.is_empty() {
         spec = spec.env("PYTHONPATH", &paths);
     }
-    spec.args(args.iter().cloned())
+    spec.args(args.iter().cloned().chain(naming))
         // Would let one check influence the next through cached bytecode.
         .env("PYTHONDONTWRITEBYTECODE", "1")
         // Scripts on Windows would otherwise prefer a `node.cmd` that the
@@ -148,6 +149,58 @@ pub async fn run(
         .env("PYTEST_ADDOPTS", &pytest_options())
         .run(None, timeout, cancel)
         .await
+}
+
+/// What to append to `command` so that its test runner names every test. Those
+/// that have no environment variable for this otherwise give numbers, or name
+/// only slow tests, and then it cannot be told whether the same tests ran.
+fn naming(root: &Path, command: &[String]) -> Vec<String> {
+    let words: Vec<&str> = command.iter().map(String::as_str).collect();
+    let own = |flag: Option<&str>| flag.map(String::from).into_iter().collect();
+    let (manager, script) = match words[..] {
+        [m @ ("npm" | "pnpm" | "yarn"), "test" | "t", ..] => (m, "test"),
+        [m @ ("npm" | "pnpm" | "yarn"), "run" | "run-script", s, ..] => (m, s),
+        _ => return own(verbose(&words)),
+    };
+    let text = std::fs::read_to_string(root.join("package.json")).unwrap_or_default();
+    let package: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    let body = package["scripts"][script].as_str().unwrap_or_default();
+    // Only the last of several commands would get the option.
+    if body.contains(['&', '|', ';', '<', '>', '\n', '$', '`']) {
+        return vec![];
+    }
+    let all: Vec<_> = body
+        .split_whitespace()
+        .chain(words.iter().copied())
+        .collect();
+    let mut found: Vec<String> = own(verbose(&all));
+    if !found.is_empty() && manager == "npm" && !words.contains(&"--") {
+        found.insert(0, "--".into());
+    }
+    found
+}
+
+fn verbose(words: &[&str]) -> Option<&'static str> {
+    let has = |flags: &[&str]| words.iter().any(|w| flags.iter().any(|f| w.starts_with(f)));
+    let runs = |name: &str| {
+        // "vitest", "npx vitest", "node node_modules/vitest/vitest.mjs".
+        words.iter().take(3).any(|word| {
+            let file = word.rsplit(['/', '\\']).next().unwrap_or(word);
+            file.split('.').next() == Some(name)
+        })
+    };
+    if runs("vitest") {
+        let other = words.contains(&"bench") || words.contains(&"list");
+        return (!other && !has(&["--reporter"])).then_some("--reporter=verbose");
+    }
+    if runs("jest") {
+        return (!has(&["--verbose", "--reporters", "--json"])).then_some("--verbose");
+    }
+    let unittest = words.windows(2).any(|w| w == ["-m", "unittest"]);
+    if (unittest && !has(&["-q", "--quiet"])) || words.starts_with(&["go", "test"]) {
+        return (!has(&["-v", "--verbose", "-json", "-args"])).then_some("-v");
+    }
+    None
 }
 
 /// Puts the code being checked before any other copy of it. A package that is
@@ -437,6 +490,39 @@ pub fn failure_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runners_are_asked_to_name_every_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let scripts = r#"{"scripts":{"test":"vitest run","unit":"jest --coverage","both":"tsc && vitest run","own":"vitest --reporter=dot","node":"node --test"}}"#;
+        std::fs::write(dir.path().join("package.json"), scripts).unwrap();
+        for (command, expected) in [
+            (
+                "node node_modules/vitest/vitest.mjs run",
+                "--reporter=verbose",
+            ),
+            ("npx vitest run src/list.test.ts", "--reporter=verbose"),
+            ("vitest run --reporter=json", ""),
+            ("npm test", "-- --reporter=verbose"),
+            ("npm test -- src", "--reporter=verbose"),
+            ("pnpm test", "--reporter=verbose"),
+            ("yarn run unit", "--verbose"),
+            ("npm run both", ""),
+            ("npm run own", ""),
+            ("npm run node", ""),
+            ("npm run absent", ""),
+            ("npm install", ""),
+            ("go test ./...", "-v"),
+            ("go vet ./...", ""),
+            ("python -m unittest discover -s tests", "-v"),
+            ("python -m unittest -q", ""),
+            ("python -m pytest", ""),
+            ("cargo test --workspace", ""),
+        ] {
+            let words: Vec<_> = command.split(' ').map(String::from).collect();
+            assert_eq!(naming(dir.path(), &words).join(" "), expected, "{command}");
+        }
+    }
 
     #[test]
     fn repetition_goes_and_evidence_stays() {

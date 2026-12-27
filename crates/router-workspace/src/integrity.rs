@@ -640,8 +640,11 @@ pub async fn inspect(
                     .any(|(p, e)| e.id == a.id && !old.contains_key(p) && is_test(p));
                 if !moved {
                     concern(ConcernKind::TestDeleted, "deleted".into(), true);
-                    edited = true;
+                } else {
+                    // Runners name tests by file, so they have other names now.
+                    concern(ConcernKind::TestChanged, "moved".into(), false);
                 }
+                edited = true;
                 edits.insert(path.clone(), Some(a.clone()));
             }
             (Part::Test, Some(a), Some(b)) => {
