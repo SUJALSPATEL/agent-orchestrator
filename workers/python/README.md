@@ -53,9 +53,11 @@ for less of your subscriptions and your time than one strong agent.
 uv run router-bench check suites/history --sources ~/projects
 uv run router-bench run suites/history replay:solution replay:nothing --sources ~/projects
 
-# Uses your real agents, and therefore money or subscription usage. Start with one task.
-uv run router-bench run suites/history direct:claude direct:codex profile:economy \
-  profile:balanced profile:claude-led --task exact_numbers --sources ~/projects \
+# Free: may a real agent start here? Says what is missing.
+uv run router-bench ready suites/history direct:codex --task exact_numbers --sources ~/projects
+
+# Uses your real agent, and therefore money or subscription usage. Start with one task.
+uv run router-bench run suites/history direct:codex --task exact_numbers --sources ~/projects \
   --output results.jsonl
 uv run router-bench report results.jsonl              # each invocation by itself
 uv run router-bench report results.jsonl --together   # added up, if they are comparable
@@ -75,6 +77,72 @@ uv run router-bench report results.jsonl --together   # added up, if they are co
 | `basics` | two small tasks to check a setup |
 | `engineering` | a failure that was there before, a cause that others share, a test that has to change |
 | `history` | 13 changes that were made to [Skimroom](https://github.com/SUJALSPATEL/Skimroom); needs a clone with its packages installed |
+
+### Isolation
+
+A real agent only starts in a container, and only if `ready` finds nothing wrong. There is no
+option to go without. The own sandbox of an agent is not enough: that of Codex for Windows
+restricts writing but not reading, so an agent could open your clone with the solution, the
+hidden tests and the results of earlier attempts.
+
+| Process | Runs | Can see |
+|---|---|---|
+| router, grading logic | on your computer | everything; it runs no code that agents wrote |
+| agent | in a container, without root rights | the workspace, the start commit as only history, tools, its own sign-in |
+| visible checks | in a container each, without network | a copy of the workspace |
+| hidden check | in a container of its own, after the last agent ended | a copy of the result and the hidden tests |
+
+Nothing else of your computer is mounted. The packages come from an image, not from your clone.
+An agent's network has one exit, which only leads to the hosts of its provider, because the
+project with its solution may be public.
+
+`ready`, and `run` before each attempt, look at the following. What cannot be shown counts like
+what does not hold, and each record keeps the answers in `readiness`:
+
+- the version and the specification of the task are the frozen ones;
+- the workspace holds the files of the base commit, one commit, and nothing else;
+- the agent is supported, its image fits this repository and the task, it is signed in;
+- the router's effective configuration starts nothing on your computer;
+- a process in the very same container cannot reach canary files, your clone, the hidden tests,
+  your home directory, links that lead out, later commits or other hosts;
+- nor can the agent's real program, which a stand-in for the model tells to run that search.
+  This costs nothing.
+
+To prepare it, with Docker running (Docker Desktop with WSL on Windows):
+
+```sh
+uv run router-bench image suites/history --sources ~/projects   # downloads about 1 GB
+uv run router-bench login codex                                 # once; opens Codex' own sign-in
+```
+
+The sign-in is Codex' own, in a Docker volume. The one on your computer is neither read nor
+copied.
+
+| Agent | Secure runs |
+|---|---|
+| Codex | supported once the image is built, the sign-in is done and `ready` passes |
+| Claude | not supported, and refused: its program is not in the image, and its sign-in has not been tried there |
+| all others, and profiles that use them | refused |
+
+What remains:
+
+- A container shares its kernel with others (on Windows and macOS, inside of a virtual machine).
+  It is not made for code that attacks the kernel.
+- An agent's commands can read the sign-in in its volume, but can send it to its provider only.
+- A model may remember a public project. No container helps against that.
+- `check` and `replay` run the project's own code from your clone on your computer; add
+  `--isolated` to a replay to try the containers.
+
+### Versions
+
+What a suite asks for is frozen in its `specifications/`: prompts, checks, criteria, base
+commits, and the hashes of all start files and hidden tests. Records name the version and the
+fingerprint, and the report never adds up different ones. Whoever changes a task raises its
+`version` and that of the suite and runs `router-bench freeze`; stored versions never change.
+
+`history` is at version 2. Version 1 demanded two things that nobody could know, see
+[REQUIREMENTS.md](suites/history/REQUIREMENTS.md). Its results stay as they are: which version
+they belong to is told from the hash in them, and nothing is appended to their files.
 
 ### What is measured
 
@@ -128,8 +196,8 @@ with conditions. Their verdict `inconclusive` can be wrong: that version took a 
 Vitest had not mentioned for one that failed.
 
 The report says when the results are too few to tell variants apart, which is the normal case
-below some dozens of attempts, and refuses to add up results from different suites, router
-builds or systems. A single run per task proves nothing about savings; use `--repeat` for the
+below some dozens of attempts, and refuses to add up results from different suites, versions,
+router builds, systems or kinds of isolation. A single run per task proves nothing about savings; use `--repeat` for the
 tasks that matter. No results are published here: one task tried once is not one.
 
 ### Your own history
@@ -154,7 +222,10 @@ dependencies = ["node_modules"]      # copied from the clone, not installed anew
 ```
 
 Agents get the files from before the commit as a new repository, without the history that
-contains the solution. They could still find it on the network, or elsewhere on this computer
-if their own restrictions let them read there. Without `source`, a task has the directories
+contains the solution. Go through each assertion of the hidden tests: does the prompt or the
+project say it? What neither says can be taken out with `[[tasks.amendments]]`, with a reason,
+as in `history`. Then freeze the version.
+
+Without `source`, a task has the directories
 `repo/` (the starting point), `grading/` (files added before the check) and `solution/` (files
 that solve it).

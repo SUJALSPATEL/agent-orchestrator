@@ -2,6 +2,9 @@
 
 **The permission policy is a guard, not a sandbox.** Agents and your project's tests run as
 your user. Use a virtual machine or container for repositories or agents you do not trust.
+Codex' sandbox for Windows restricts writing, not reading: its commands can open any file that
+you can. Benchmarks therefore run agents
+[in containers](../workers/python/README.md#isolation); ordinary runs do not.
 
 ## What is protected
 
