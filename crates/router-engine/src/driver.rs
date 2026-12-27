@@ -20,9 +20,7 @@ use router_store::{Fate, Heartbeat, LEASE_EXPIRY, Lease, StoreError, Ticket};
 use router_workspace::{
     GitError, Repo, Workspace,
     github::{GitHub, NewPullRequest},
-    process::End,
     survey::survey,
-    verify,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -299,25 +297,20 @@ impl<'a> Driver<'a> {
                 )
             })
             .collect();
-        report.extend(latest.iter().map(|t| {
+        for t in latest {
             let summary = if t.passed {
                 format!("`{}` passed.", t.command)
             } else {
-                let end = if t.timed_out {
-                    End::TimedOut
-                } else {
-                    End::Exited
-                };
-                verify::failure_summary(&t.command, &t.stdout, &t.stderr, t.exit_code, end)
+                self.diagnosis(t).await?
             };
-            match t.stage {
+            report.push(match t.stage {
                 Stage::Original => {
                     format!("With the original tests and test configuration: {summary}")
                 }
                 Stage::Combined => format!("Merged with newer commits: {summary}"),
                 _ => summary,
-            }
-        }));
+            });
+        }
         Ok(report.join("\n\n"))
     }
 
@@ -523,6 +516,8 @@ impl<'a> Driver<'a> {
             ));
         }
         self.run.test_attempt += 1;
+        // Those of the last attempt would only mislead.
+        tree.forget_logs()?;
         self.run.verified = None;
         self.run.verification = None;
         self.run.combined = None;

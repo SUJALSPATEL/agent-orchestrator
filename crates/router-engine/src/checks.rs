@@ -38,6 +38,13 @@ pub(crate) struct Staged {
     setup_failed: bool,
 }
 
+/// Name of the file with the complete output of a check.
+fn log_name(test: &TestRecord, stream: &str) -> String {
+    let which = crate::app::sha256(test.command.as_bytes());
+    let stage = test.stage.as_str();
+    format!("{}-{stage}-{}-{stream}.log", test.attempt, &which[..6])
+}
+
 fn find<'a>(list: &'a [Outcome], command: &str) -> Option<&'a Outcome> {
     list.iter().find(|o| o.command == command)
 }
@@ -348,6 +355,15 @@ impl Driver<'_> {
             stdout: clip_start(&done.stdout, STORED_OUTPUT),
             stderr: clip_start(&done.stderr, STORED_OUTPUT),
         };
+        if !passed && matches!(stage, Stage::Change | Stage::Original | Stage::Combined) {
+            let tree = open(&self.run).await?;
+            for (stream, text) in [("stdout", &done.stdout), ("stderr", &done.stderr)] {
+                if !text.trim().is_empty() {
+                    let text = self.engine.store.redactor().redact(text);
+                    tree.keep_log(&log_name(&record, stream), &text)?;
+                }
+            }
+        }
         self.engine.store.save_test(self.run.id, &record).await?;
         self.event(EventKind::TestFinished {
             stage,
@@ -359,6 +375,79 @@ impl Driver<'_> {
         })
         .await?;
         Ok(record.outcome())
+    }
+
+    /// What agents are told about a failed check: the parts that matter, taken
+    /// from its complete output, and where the rest is.
+    pub async fn diagnosis(&self, test: &TestRecord) -> Phase<String> {
+        let tree = open(&self.run).await?;
+        let (mut streams, mut places) = (Vec::new(), Vec::new());
+        for (stream, stored) in [("stdout", &test.stdout), ("stderr", &test.stderr)] {
+            let name = log_name(test, stream);
+            match tree.read_log(&name) {
+                Some((path, full)) => {
+                    places.push(format!("`{path}` ({} lines)", full.lines().count()));
+                    streams.push(self.skim(full).await?);
+                }
+                None => streams.push(stored.clone()),
+            }
+        }
+        let end = if test.timed_out {
+            End::TimedOut
+        } else {
+            End::Exited
+        };
+        let mut out =
+            verify::failure_summary(&test.command, &streams[0], &streams[1], test.exit_code, end);
+        if out.contains("omitted]") || out.contains("[...]") {
+            out.push_str(&format!(
+                "This is an excerpt. If it does not explain the failure, search the complete output: {}\n",
+                places.join(", ")
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Condenses output with Skimroom, if that is configured.
+    async fn skim(&self, text: String) -> Phase<String> {
+        let config = &self.engine.config;
+        let Some(package) = &config.context.skimroom else {
+            return Ok(text);
+        };
+        let script = router_agents::find_node_worker(config)
+            .and_then(|main| Some(main.parent()?.join("skimroom.ts")));
+        let Some(script) = script.filter(|s| s.is_file()) else {
+            return Ok(text);
+        };
+        let mut spec = router_workspace::ProcessSpec::new(
+            &config.runtime.node,
+            script.parent().unwrap_or(&script),
+        )
+        .args([script.to_string_lossy(), package.to_string_lossy()]);
+        spec.keep_output = text.len() + 64 * 1024;
+        let done = Box::pin(spec.run(Some(&text), Duration::from_secs(20), &self.cancel)).await;
+        match done {
+            Ok(done) if done.success() && !done.stdout.trim().is_empty() => {
+                if done.stdout.len() < text.len() {
+                    self.event(EventKind::Note {
+                        message: format!(
+                            "Skimroom reduced the output of a check from {} to {} bytes",
+                            text.len(),
+                            done.stdout.len()
+                        ),
+                    })
+                    .await?;
+                }
+                Ok(done.stdout)
+            }
+            _ => {
+                self.warn(
+                    "Skimroom could not condense the output of a check; see context.skimroom",
+                )
+                .await?;
+                Ok(text)
+            }
+        }
     }
 
     /// Stored outcomes of a stage for one tree, the latest of each command.

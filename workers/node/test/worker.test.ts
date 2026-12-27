@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { buildOptions, ClaudeRun, toAction } from "../src/claude.ts";
 import { CodexRun, threadOptions } from "../src/codex.ts";
 import { claudeWindow, codexWindows } from "../src/quota.ts";
+import { condense } from "../src/skimroom.ts";
 import type { Action, AgentEvent, RunContext, RunParams } from "../src/protocol.ts";
 
 const params: RunParams = { agent: "claude", prompt: "p", cwd: "/w", access: "read_only" };
@@ -110,6 +111,17 @@ test("resumed, limited and interrupted sessions are accounted for", () => {
   const codex = new CodexRun(context);
   codex.handle({ type: "turn.failed", error: { message: "You've hit your usage limit." } });
   assert.equal(codex.finish().error?.kind, "rate_limit");
+});
+
+test("Skimroom condenses a log without leaving references to its own memory", async () => {
+  class InMemoryContentStore {}
+  const optimize = async ({ content }: { content?: string }) => ({
+    changed: content !== "short",
+    optimizedContent: "a\n[skimroom: 8 of 10 identical lines omitted]\na\n[skimroom: full original retained at skimroom://v1/0]",
+  });
+  const library = { InMemoryContentStore, createSkimroom: () => ({ optimize }) };
+  assert.equal(await condense(library, "long"), "a\n[skimroom: 8 of 10 identical lines omitted]\na");
+  assert.equal(await condense(library, "short"), "short");
 });
 
 test("limits are reported in the providers' own windows", () => {

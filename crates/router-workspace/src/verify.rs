@@ -330,6 +330,67 @@ pub async fn surroundings(root: &Path, checks: &Checks) -> Option<String> {
     Some(out)
 }
 
+/// Words of lines that may explain a failure.
+const MARKERS: &[&str] = &[
+    "error",
+    "fail",
+    "panicked",
+    "assert",
+    "exception",
+    "traceback",
+    "expected",
+    "not ok",
+];
+
+fn is_telling(line: &str) -> bool {
+    let line = line.to_lowercase();
+    MARKERS.iter().any(|m| line.contains(m))
+}
+
+/// Replaces the middle of long runs of lines that differ in numbers only, such
+/// as progress. Lines that may explain a failure have to be the same.
+pub fn without_repetition(text: &str) -> String {
+    const LEAST: usize = 5;
+    let shape = |line: &str| -> String {
+        if is_telling(line) {
+            return line.trim_end().to_string();
+        }
+        let line = line.trim_end();
+        let mut shape = String::with_capacity(line.len());
+        for c in line.chars() {
+            match c.is_ascii_digit() {
+                true if shape.ends_with('#') => {}
+                true => shape.push('#'),
+                false => shape.push(c),
+            }
+        }
+        shape
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    while start < lines.len() {
+        let like = shape(lines[start]);
+        let run = lines[start..].iter().take_while(|l| shape(l) == like);
+        let end = start + run.count();
+        let run = &lines[start..end];
+        if run.len() >= LEAST {
+            let left_out = run.len() - 2;
+            let (first, last) = (run[0], run[run.len() - 1]);
+            out.push_str(&format!(
+                "{first}\n[{left_out} similar lines omitted]\n{last}\n"
+            ));
+        } else {
+            run.iter().for_each(|line| {
+                out.push_str(line);
+                out.push('\n');
+            });
+        }
+        start = end;
+    }
+    out
+}
+
 /// The part of a failed command's output most likely to explain the failure.
 pub fn failure_summary(
     command: &str,
@@ -338,16 +399,6 @@ pub fn failure_summary(
     exit_code: Option<i32>,
     end: End,
 ) -> String {
-    const MARKERS: &[&str] = &[
-        "error",
-        "fail",
-        "panicked",
-        "assert",
-        "exception",
-        "traceback",
-        "expected",
-        "not ok",
-    ];
     const CONTEXT: usize = 3;
     let outcome = match (end, exit_code) {
         (End::TimedOut, _) => "timed out".to_string(),
@@ -357,14 +408,14 @@ pub fn failure_summary(
     };
     let mut out = format!("`{command}` {outcome}.\n");
     for (name, text) in [("stdout", stdout), ("stderr", stderr)] {
+        let text = without_repetition(text);
         let lines: Vec<_> = text.lines().collect();
         if lines.iter().all(|l| l.trim().is_empty()) {
             continue;
         }
         let mut keep = vec![false; lines.len()];
         for (i, text) in lines.iter().enumerate() {
-            let lower = text.to_lowercase();
-            if MARKERS.iter().any(|m| lower.contains(m)) || i + 15 >= lines.len() {
+            if is_telling(text) || i + 15 >= lines.len() {
                 let last = (i + CONTEXT).min(lines.len() - 1);
                 keep[i.saturating_sub(CONTEXT)..=last].fill(true);
             }
@@ -386,6 +437,20 @@ pub fn failure_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repetition_goes_and_evidence_stays() {
+        let progress: Vec<_> = (0..200).map(|i| format!("compiling {i} of 200")).collect();
+        let failures: Vec<_> = (0..6).map(|i| format!("FAILED case {i}")).collect();
+        let text = [progress, failures.clone(), vec!["waiting".into(); 9]]
+            .concat()
+            .join("\n");
+        let short = without_repetition(&text);
+        assert!(short.starts_with("compiling 0 of 200\n[198 similar lines omitted]\n"));
+        assert!(failures.iter().all(|f| short.contains(f)), "{short}");
+        assert_eq!(short.matches("waiting").count(), 2);
+        assert_eq!(without_repetition("a\nb\na\n"), "a\nb\na\n");
+    }
 
     #[test]
     fn detects_checks_from_project_files() {
@@ -460,12 +525,14 @@ mod tests {
 
     #[test]
     fn failure_summary_keeps_the_relevant_lines() {
-        let mut lines: Vec<_> = (0..200).map(|i| format!("ok {i}")).collect();
+        // Not only different numbers, which would count as repetition.
+        let word = |i: usize| "x".repeat(i);
+        let mut lines: Vec<_> = (0..200).map(|i| format!("ok {}", word(i))).collect();
         lines[50] = "thread 'x' panicked at src/lib.rs:5".into();
         let text = failure_summary("cargo test", &lines.join("\n"), "", Some(101), End::Exited);
         assert!(
-            text.contains("code 101") && text.contains("src/lib.rs:5") && text.contains("ok 199")
+            text.contains("code 101") && text.contains("src/lib.rs:5") && text.contains(&word(199))
         );
-        assert!(!text.contains("ok 100\n") && text.contains("[...]"));
+        assert!(!text.contains(&format!("ok {}\n", word(100))) && text.contains("[...]"));
     }
 }

@@ -103,6 +103,22 @@ inconclusive. Edits are recognised in the usual test folders and file names, ins
 source files, and in the configuration of common runners. If tests were edited, the original
 ones are run against the new code as well.
 
+## What agents get to read
+
+An agent that repairs a failed check gets an excerpt: messages about failures with their
+surroundings, without repeated lines. The complete output, without secrets, is in
+`.git/check-logs` of its directory, and the brief says so. The brief never contains it.
+
+[Skimroom](https://github.com/SUJALSPATEL/Skimroom) can condense the output first:
+
+```toml
+[context]
+skimroom = "C:/path/to/Skimroom"   # a built copy, with dist/index.js
+```
+
+It runs on this computer. The run notes how much smaller the output became. If it fails, you
+are warned and the output is used as it is.
+
 ## Profiles
 
 ```toml

@@ -9,7 +9,7 @@ use crate::{
     usage::Pricing,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 use thiserror::Error;
 
 pub const DEFAULTS: &str = include_str!("defaults.toml");
@@ -27,6 +27,7 @@ pub enum ConfigError {
 pub struct Config {
     pub default_profile: String,
     pub runtime: Runtime,
+    pub context: Context,
     pub limits: Limits,
     pub permissions: PermissionPolicy,
     pub verify: Verify,
@@ -48,6 +49,15 @@ pub struct Runtime {
     pub python: String,
     /// GitHub's command-line program, for issues and pull requests.
     pub gh: String,
+}
+
+/// What agents are given to read.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Context {
+    /// Directory of a built copy of Skimroom, which then condenses the output
+    /// of failed checks before the relevant parts are chosen.
+    pub skimroom: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

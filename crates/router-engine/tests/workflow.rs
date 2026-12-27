@@ -10,6 +10,7 @@ use router_core::{
 };
 use router_engine::{Choice, EngineError};
 use std::{
+    path::Path,
     sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
@@ -666,4 +667,70 @@ async fn a_continued_session_and_a_refusal_are_recorded_for_what_they_are() {
     let quota = world.store.quota().await.unwrap();
     let limited: Vec<_> = quota.iter().map(|o| o.limited).collect();
     assert_eq!(limited, [true], "{quota:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repair_starts_from_an_excerpt_and_can_read_the_complete_output() {
+    let world = World::new().await;
+    world.put(
+        "check.js",
+        r#"for (let i = 0; i < 5000; i++) console.log(`step ${i} of 5000`);
+if (!require("fs").readFileSync("value.txt", "utf8").includes("good")) {
+  console.log("AssertionError: value is not good");
+  for (let i = 0; i < 5000; i++) console.log(`cleaning ${i}`);
+  process.exit(1);
+}"#,
+    );
+    world.commit("check").await;
+    // What Skimroom is asked for, without what it can do.
+    let package = world.dir.path().join("skimroom/dist");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("index.js"),
+        "export class InMemoryContentStore {}\nexport const createSkimroom = () => ({ optimize: async ({ content }) => ({ changed: true, optimizedContent: content.replace(/cleaning \\d+\\n?/g, '') }) });\n",
+    )
+    .unwrap();
+    std::fs::write(
+        world.dir.path().join("skimroom/package.json"),
+        r#"{"type":"module"}"#,
+    )
+    .unwrap();
+    let agent = Arc::new(scripted(|task, call| {
+        if call == 1 {
+            // Named in the brief, complete, and no part of the change.
+            let logs = task.cwd.join(".git/check-logs");
+            let log = std::fs::read_dir(logs).unwrap().next().unwrap().unwrap();
+            assert!(task.prompt.contains(&*log.file_name().to_string_lossy()));
+            let log = std::fs::read_to_string(log.path()).unwrap();
+            assert!(log.lines().count() > 10_000);
+        }
+        write(task, if call == 0 { "bad\n" } else { "good\n" });
+        Ok("done".into())
+    }));
+    let worker = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workers/node/src/main.ts");
+    let toml = format!(
+        "[verify]\ncommands = [[\"node\", \"check.js\"]]\n[runtime]\nnode_worker = '{}'\n[context]\nskimroom = '{}'\n",
+        worker.display(),
+        world.dir.path().join("skimroom").display()
+    );
+    let engine = world.engine(vec![agent.clone()], &toml);
+    let run = world.run(&engine, world.request("Add pagination")).await;
+    assert_eq!(
+        run.state,
+        RunState::AwaitingFinalApproval,
+        "{:?}",
+        run.error
+    );
+    let prompts = agent.prompts.lock().unwrap().clone();
+    let repair = &prompts[1].1;
+    assert!(repair.contains("AssertionError: value is not good"));
+    assert!(repair.len() < 5_000, "{} bytes", repair.len());
+    let events = world
+        .store
+        .events_after(0, Some(run.id), 500)
+        .await
+        .unwrap();
+    assert!(events.iter().any(|e| matches!(&e.kind, EventKind::Note { message } if message.starts_with("Skimroom reduced"))));
+    let (files, _) = engine.diff(&run).await.unwrap();
+    assert_eq!(files.len(), 1, "{files:?}");
 }

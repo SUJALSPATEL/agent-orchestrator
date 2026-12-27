@@ -63,6 +63,8 @@ fn write(path: &Path, content: impl AsRef<[u8]>) -> Result<()> {
     std::fs::write(path, content).map_err(io(path))
 }
 
+const LOGS: &str = ".git/check-logs";
+
 /// Deletes a file, a link or a directory, without following links.
 fn delete(path: &Path) -> Result<()> {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -216,6 +218,30 @@ impl Workspace {
         let hooks = std::fs::read_dir(dir.join("hooks")).is_ok_and(|mut d| d.next().is_some());
         let extra = ["info/attributes", "commondir", "config.worktree"];
         !is_dir || !same || hooks || extra.iter().any(|f| dir.join(f).exists())
+    }
+
+    /// Keeps the complete output of a check where agents can read it, and
+    /// returns its path in the workspace. Inside of `.git` it is no part of the
+    /// change, and it is never read as evidence.
+    pub fn keep_log(&self, name: &str, text: &str) -> Result<String> {
+        let path = format!("{LOGS}/{name}");
+        write(&self.root().join(&path), text)?;
+        Ok(path)
+    }
+
+    /// A log that was kept, unless an agent put something else in its place.
+    pub fn read_log(&self, name: &str) -> Option<(String, String)> {
+        let path = format!("{LOGS}/{name}");
+        let full = self.root().join(&path);
+        let folder = full.parent()?;
+        if is_link(folder) || !std::fs::symlink_metadata(&full).ok()?.is_file() {
+            return None;
+        }
+        Some((path, std::fs::read_to_string(full).ok()?))
+    }
+
+    pub fn forget_logs(&self) -> Result<()> {
+        delete(&self.root().join(LOGS))
     }
 
     /// Records everything in the workspace, except for ignored files.
