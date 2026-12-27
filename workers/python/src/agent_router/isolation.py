@@ -446,7 +446,9 @@ def close(attempt: str, providers: dict[str, Provider] | None = None) -> list[st
         labels = json.loads(must(docker("volume", "inspect", home)))[0]["Labels"]
         name = labels.get(f"{LABEL}.agent", "")
         provider = (PROVIDERS | (providers or {})).get(name)
-        if provider and provider.keep and not notes:
+        # Docker would create a missing volume. After signing out, nothing is stored again.
+        stored = docker("volume", "inspect", volume(name)).returncode == 0
+        if provider and provider.keep and stored and not notes:
             # Sign-ins are renewed now and then, and the old one is then void.
             mounts = [mounted(home, "/state"), mounted(volume(name), "/login", True)]
             done = trusted(labels[f"{LABEL}.image"], provider.keep, *mounts)

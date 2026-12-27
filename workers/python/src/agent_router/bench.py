@@ -977,6 +977,8 @@ def account(action: str, agent: str) -> int:
     with isolation.held(f"login-{agent}") as free:
         if not free:
             raise RuntimeError(f"a benchmark uses the sign-in of {agent}; wait until it has ended")
+        # Attempts that were cut short may still have copies of the sign-in.
+        isolation.sweep()
         volume = isolation.volume(agent)
         exists = isolation.docker("volume", "inspect", volume).returncode == 0
         if action == "logout" and not exists:

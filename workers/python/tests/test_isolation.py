@@ -379,6 +379,38 @@ def test_real_codex_keeps_its_sign_in_to_itself(codex_image, tmp_path):
         isolation.must(isolation.docker("volume", "rm", "--force", volume))
 
 
+def test_real_codex_signs_in_and_out_within_its_limits(codex_image, monkeypatch):
+    """As far as that goes without a network: it starts, and only the network is missing."""
+    volume = f"{isolation.LABEL}-login-test{uuid.uuid4().hex[:8]}"
+    monkeypatch.setattr(isolation, "volume", lambda _: volume)
+    codex, login = isolation.PROVIDERS["codex"], isolation.mounted(volume, "/login", True)
+
+    def run(command):
+        line = image.account_command("codex", codex_image, command)
+        line = ["--network=none" if part == "--network=bridge" else part for part in line]
+        done = subprocess.run(
+            [part for part in line if part not in ("--tty", "--interactive")],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+        )  # fmt: skip
+        return done.returncode, done.stdout + done.stderr
+
+    def files():
+        return isolation.trusted(codex_image, ["ls", "/login"], login).stdout.split()
+
+    try:
+        code, said = run(codex.sign_in)
+        assert code != 0 and "auth.openai.com" in said, said
+        assert "denied" not in said and "Read-only" not in said and "auth.json" not in files()
+        text = made_up_sign_in("made-up-" * 8, datetime.now(UTC))
+        fill = ["sh", "-c", f"printf %s '{text}' > /login/auth.json"]
+        isolation.must(isolation.trusted(codex_image, fill, login))
+        assert run(codex.status) == (0, "Logged in using ChatGPT\n")
+        code, said = run(codex.sign_out)
+        assert "auth.json" not in files(), said
+    finally:
+        isolation.must(isolation.docker("volume", "rm", "--force", volume))
+
+
 def test_real_codex_has_a_way_to_its_service(codex_image, tmp_path):
     codex = isolation.PROVIDERS["codex"]
     nowhere = codex.model_copy(update={"hosts": ["nowhere.invalid"]})
@@ -489,6 +521,14 @@ def test_what_an_agent_leaves_does_not_become_its_sign_in(cell, sign_in, image_i
     mounts = [isolation.mounted(isolation.volume(sign_in), "/login")]
     kept = isolation.trusted(image_id, ["cat", "/login/auth.json"], *mounts)
     assert kept.stdout == SECRET
+
+
+def test_nothing_is_stored_after_signing_out(cell, sign_in, image_id):
+    providers = {sign_in: SIGN_IN}
+    isolation.state(cell.model_copy(update={"providers": providers}), sign_in, SIGN_IN)
+    isolation.must(isolation.docker("volume", "rm", isolation.volume(sign_in)))
+    assert isolation.close(cell.attempt, providers) == []
+    assert isolation.docker("volume", "inspect", isolation.volume(sign_in)).returncode != 0
 
 
 def test_a_sign_in_that_is_paid_by_use_is_refused(cell, sign_in):
