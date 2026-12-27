@@ -1,6 +1,6 @@
 //! Running the project's own checks and summarising what went wrong.
 
-use crate::process::{End, Finished, ProcessError, ProcessSpec};
+use crate::process::{End, Finished, ProcessError, ProcessSpec, environment, resolve};
 use router_core::{
     config::Verify,
     handoff::{clip, clip_start},
@@ -285,6 +285,49 @@ pub async fn versions(root: &Path, commands: &[CommandLine]) -> BTreeMap<String,
         .into_iter()
         .flatten()
         .collect()
+}
+
+/// Everything outside of the repository that is known to influence `commands`:
+/// programs, installed Python packages, the system and the environment. `None`
+/// if something about it cannot be determined.
+pub async fn surroundings(root: &Path, checks: &Checks) -> Option<String> {
+    let mut out = format!("{} {}\n", std::env::consts::OS, std::env::consts::ARCH);
+    let mut python: Option<CommandLine> = None;
+    for command in checks.setup.iter().chain(&checks.commands) {
+        let program = command.first()?;
+        let path = resolve(program)?;
+        let about = path.metadata().ok()?;
+        out.push_str(&format!(
+            "{} {} {:?}\n",
+            path.display(),
+            about.len(),
+            about.modified().ok()?
+        ));
+        python = match program.as_str() {
+            "python" | "python3" | "py" => Some(line(&[program])),
+            "pytest" => Some(line(&["python"])),
+            _ => python,
+        };
+    }
+    let all: Vec<_> = checks
+        .setup
+        .iter()
+        .chain(&checks.commands)
+        .cloned()
+        .collect();
+    out.push_str(&format!("{:?}\n", versions(root, &all).await));
+    if let Some(mut command) = python {
+        // Not described by any file of the project.
+        const PACKAGES: &str = "import importlib.metadata as m\nprint(sorted((d.metadata['Name'] or '', d.version) for d in m.distributions()))";
+        command.extend(["-c".into(), PACKAGES.into()]);
+        let limit = Duration::from_secs(30);
+        let done = Box::pin(run(root, &command, limit, &CancellationToken::new())).await;
+        out.push_str(&done.ok().filter(Finished::success)?.stdout);
+    }
+    for (name, value) in environment() {
+        out.push_str(&format!("{name}={value}\n"));
+    }
+    Some(out)
 }
 
 /// The part of a failed command's output most likely to explain the failure.

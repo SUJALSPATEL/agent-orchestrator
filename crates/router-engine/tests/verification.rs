@@ -380,3 +380,39 @@ async fn nothing_is_spent_on_a_run_that_could_not_be_checked() {
     assert!(run.error.unwrap().contains("no-such-program-here"));
     assert!(agent.prompts.lock().unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passing_results_from_before_are_reused_until_something_fails() {
+    let world = cart(&[]).await;
+    const GOOD: &[(&str, &str)] = &[("notes.txt", "more\n")];
+    let before = async |run: &router_core::RunRecord| {
+        let events = world
+            .store
+            .events_after(0, Some(run.id), 500)
+            .await
+            .unwrap();
+        let ran = |e: &&router_core::Event| matches!(&e.kind, router_core::EventKind::TestStarted { stage, .. } if *stage == Stage::Baseline);
+        events.iter().filter(ran).count()
+    };
+    let first = change(&world, GOOD).await;
+    assert_eq!((status(&first), before(&first).await), (Status::Passed, 1));
+    let second = change(&world, GOOD).await;
+    assert_eq!(
+        (status(&second), before(&second).await),
+        (Status::Passed, 0)
+    );
+
+    // Nothing is blamed on a change because of an old result.
+    let broken = change(&world, &[("cart.js", BROKEN)]).await;
+    assert_eq!(broken.state, RunState::NeedsAttention);
+    assert_eq!(status(&broken), Status::Regression);
+    assert_eq!(before(&broken).await, 1);
+
+    // Another state of the code has nothing to do with it.
+    world.put("cart.js", BROKEN);
+    world.commit("break it").await;
+    let third = change(&world, GOOD).await;
+    assert_eq!(before(&third).await, 1);
+    let fourth = change(&world, GOOD).await;
+    assert_eq!(before(&fourth).await, 1, "failures are never taken over");
+}

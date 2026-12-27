@@ -72,6 +72,11 @@ at all, a run is clearly marked as unverified. `router init --project` writes th
 The commands are read from the commit a run starts from, not from what an agent leaves
 behind. They also run once before the first agent starts; `baseline = false` under `[verify]`
 turns that off for very slow suites, at the price of not knowing which failures are new.
+If all of them passed within the last 24 hours on exactly the same content, with the same
+commands, settings, programs, Python packages and environment variables, that result is used
+again. Dependencies must be fixed by a lock file for that. If the change then fails, the checks
+are repeated without it before anything is concluded. What cannot be seen, such as the content of
+a database, is not taken into account; `reuse_baseline = false` turns this off.
 Checks run in a worktree of their own next to the agents' one, so expect a second copy of
 installed dependencies and build output until the run ends.
 

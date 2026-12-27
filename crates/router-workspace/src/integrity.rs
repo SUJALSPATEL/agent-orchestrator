@@ -723,6 +723,12 @@ const LOCKS: &[&str] = &[
     "go.sum",
 ];
 
+/// Whether installing dependencies gives the same ones every time.
+pub async fn is_locked(repo: &Repo, tree: &str) -> Result<bool, GitError> {
+    let entries = repo.entries(tree).await?;
+    Ok(entries.keys().any(|path| LOCKS.contains(&name(path))))
+}
+
 /// Changes whenever the installed dependencies may be out of date.
 pub async fn dependencies(repo: &Repo, tree: &str) -> Result<String, GitError> {
     let mut key = String::new();

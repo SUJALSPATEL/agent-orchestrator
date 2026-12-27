@@ -28,6 +28,9 @@ use std::time::Duration;
 /// Bytes of each output stream to store.
 const STORED_OUTPUT: usize = 64 * 1024;
 
+/// How old results from before a change may be to be used for another run.
+const REUSE_FOR: chrono::TimeDelta = chrono::TimeDelta::hours(24);
+
 /// The results of running all checks on one tree.
 pub(crate) struct Staged {
     outcomes: Vec<Outcome>,
@@ -98,11 +101,20 @@ impl Driver<'_> {
         }
         if self.engine.config.verify.baseline {
             let tree = self.repo().tree_of(&base).await?;
-            self.event(EventKind::Note {
-                message: "Running the checks before any change is made".into(),
-            })
-            .await?;
-            let done = Box::pin(self.stage(&check, &tree, Stage::Baseline, &plan.commands)).await?;
+            let key = Box::pin(self.baseline_key(&check, &plan, &tree)).await?;
+            let reused = match &key {
+                Some(key) => self.reuse_baseline(key, &plan, &tree).await?,
+                None => false,
+            };
+            let commands: &[CommandLine] = if reused { &[] } else { &plan.commands };
+            if !reused {
+                self.event(EventKind::Note {
+                    message: "Running the checks before any change is made".into(),
+                })
+                .await?;
+            }
+            // Dependencies are installed in any case, for the agents as well.
+            let done = Box::pin(self.stage(&check, &tree, Stage::Baseline, commands)).await?;
             let failing = done.outcomes.iter().filter(|o| !o.passed);
             let failing: Vec<_> = failing.map(|o| format!("`{}`", o.command)).collect();
             let failing = failing.join(", ");
@@ -118,9 +130,98 @@ impl Driver<'_> {
             }
             check.remember_installed().await?;
             self.prepare_for_agents(&check, &plan.setup).await?;
+            // Others would take over a failure that may have a passing cause,
+            // such as a database that is not running.
+            if let (Some(key), false, true) = (&key, reused, failing.is_empty()) {
+                let store = &self.engine.store;
+                store.share_baseline(key, self.run.id, &tree).await?;
+            }
+            self.run.reused_baseline = key.filter(|_| reused);
         }
         self.run.test_plan = Some(plan);
         Ok(self.save().await?)
+    }
+
+    /// Identifies everything that is known to influence the checks of a tree.
+    /// `None` if that is not enough to rely on earlier results.
+    async fn baseline_key(
+        &self,
+        check: &Workspace,
+        plan: &TestPlan,
+        tree: &str,
+    ) -> Phase<Option<String>> {
+        if !self.engine.config.verify.reuse_baseline
+            || (!plan.setup.is_empty() && !integrity::is_locked(&self.repo(), tree).await?)
+        {
+            return Ok(None);
+        }
+        let checks = verify::Checks {
+            setup: plan.setup.clone(),
+            commands: plan.commands.clone(),
+        };
+        let Some(surroundings) = verify::surroundings(check.root(), &checks).await else {
+            return Ok(None);
+        };
+        let parts = serde_json::json!([
+            env!("CARGO_PKG_VERSION"),
+            self.run.request.repo,
+            tree,
+            plan.setup,
+            plan.commands,
+            plan.settings,
+            surroundings,
+        ]);
+        Ok(Some(crate::app::sha256(parts.to_string().as_bytes())))
+    }
+
+    /// Takes over the results of an earlier run, if they are complete.
+    async fn reuse_baseline(&mut self, key: &str, plan: &TestPlan, tree: &str) -> Phase<bool> {
+        let store = &self.engine.store;
+        let Some((at, mut tests)) = store.shared_baseline(key, REUSE_FOR).await? else {
+            return Ok(false);
+        };
+        let lines: Vec<_> = plan.commands.iter().map(|c| verify::display(c)).collect();
+        tests.retain(|t| lines.contains(&t.command));
+        let complete = lines
+            .iter()
+            .all(|line| tests.iter().any(|t| t.command == *line));
+        if !complete || tests.iter().any(|t| !t.passed || t.tree != tree) {
+            return Ok(false);
+        }
+        for test in &tests {
+            store.save_test(self.run.id, test).await?;
+        }
+        let minutes = (chrono::Utc::now() - at).num_minutes();
+        self.event(EventKind::Note {
+            message: format!(
+                "The checks passed on this code {minutes} minute(s) ago with the same commands, programs and environment; using that result"
+            ),
+        })
+        .await?;
+        Ok(true)
+    }
+
+    /// Repeats checks whose results were taken over, before anything is
+    /// blamed on the change because of them.
+    async fn confirm_baseline(
+        &mut self,
+        check: &Workspace,
+        plan: &TestPlan,
+        base: &str,
+    ) -> Phase<bool> {
+        let Some(key) = self.run.reused_baseline.take() else {
+            return Ok(false);
+        };
+        self.event(EventKind::Note {
+            message: "Something fails with the change; repeating the checks without it, whose result was from an earlier run".into(),
+        })
+        .await?;
+        let done = Box::pin(self.stage(check, base, Stage::Baseline, &plan.commands)).await?;
+        if done.outcomes.iter().any(|o| !o.passed) {
+            self.engine.store.forget_baseline(&key).await?;
+        }
+        self.save().await?;
+        Ok(true)
     }
 
     /// Installs dependencies where agents work, so that they can run the
@@ -357,6 +458,12 @@ impl Driver<'_> {
         let first = Box::pin(self.stage(&check, snapshot, Stage::Change, &commands)).await?;
         if let Some(outside) = Box::pin(self.outside(&check, snapshot, &commands)).await? {
             concerns.push(outside);
+        }
+        if first.outcomes.iter().any(|o| !o.passed)
+            && Box::pin(self.confirm_baseline(&check, &plan, &base)).await?
+        {
+            // Without commands: brings back the content and its dependencies.
+            Box::pin(self.stage(&check, snapshot, Stage::Change, &[])).await?;
         }
         let stored = self.stored(Stage::Baseline, &base).await?;
         if first.setup_failed

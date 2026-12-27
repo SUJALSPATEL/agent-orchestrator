@@ -21,6 +21,7 @@ commands = []
 setup = []
 autodetect = true
 baseline = true
+reuse_baseline = true
 
 [server]
 port = 4517

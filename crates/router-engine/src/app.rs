@@ -201,10 +201,12 @@ fn key(path: &Path) -> String {
 fn digest(path: &Path) -> Result<String, EngineError> {
     let bytes =
         std::fs::read(path).map_err(|e| EngineError::Setup(format!("{}: {e}", path.display())))?;
-    Ok(Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(sha256(&bytes))
+}
+
+pub(crate) fn sha256(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn create_private_dir(path: &Path) -> std::io::Result<()> {

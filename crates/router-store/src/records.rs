@@ -314,6 +314,46 @@ impl Store {
             .collect()
     }
 
+    /// Remembers that this run's results from before the change hold for
+    /// everything with the same `key`.
+    pub async fn share_baseline(&self, key: &str, run_id: Uuid, tree: &str) -> Result<()> {
+        sqlx::query("INSERT OR REPLACE INTO baselines (key, run_id, tree, at) VALUES (?, ?, ?, ?)")
+            .bind(key)
+            .bind(run_id.to_string())
+            .bind(tree)
+            .bind(millis(Utc::now()))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Shared results that are not older than `age`, and when they are from.
+    pub async fn shared_baseline(
+        &self,
+        key: &str,
+        age: chrono::TimeDelta,
+    ) -> Result<Option<(DateTime<Utc>, Vec<TestRecord>)>> {
+        let found = sqlx::query("SELECT run_id, tree, at FROM baselines WHERE key = ? AND at >= ?")
+            .bind(key)
+            .bind(millis(Utc::now() - age))
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = found else { return Ok(None) };
+        let tree: String = row.try_get("tree")?;
+        let tests = self.tests(parse_uuid(&row.try_get::<String, _>("run_id")?)?);
+        let mut tests = tests.await?;
+        tests.retain(|t| t.stage == Stage::Baseline && t.tree == tree);
+        Ok(Some((from_millis(row.try_get("at")?), tests)))
+    }
+
+    pub async fn forget_baseline(&self, key: &str) -> Result<()> {
+        sqlx::query("DELETE FROM baselines WHERE key = ?")
+            .bind(key)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn save_review(&self, run_id: Uuid, review: &Review) -> Result<()> {
         sqlx::query(
             "INSERT INTO reviews (run_id, verdict, findings, data, at) VALUES (?, ?, ?, ?, ?)",

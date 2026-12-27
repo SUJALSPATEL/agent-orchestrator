@@ -250,6 +250,42 @@ fn child_env(pass: &[String]) -> Vec<(OsString, OsString)> {
         .collect()
 }
 
+/// The environment that processes get, for comparing it with another time.
+/// Without variables that only describe a terminal or a session.
+pub fn environment() -> Vec<(String, String)> {
+    const SESSION: &[&str] = &[
+        "_",
+        "PWD",
+        "OLDPWD",
+        "SHLVL",
+        "PROMPT",
+        "PS1",
+        "SESSIONNAME",
+        "COLUMNS",
+        "LINES",
+        "COLORTERM",
+        "WINDOWID",
+        "TMUX",
+        "TMUX_PANE",
+        "STY",
+    ];
+    const FAMILIES: &[&str] = &[
+        "TERM", "WT_", "VSCODE_", "CLAUDE", "SSH_", "ROUTER_", "KITTY_", "ITERM_",
+    ];
+    let mut all: Vec<_> = child_env(&[])
+        .into_iter()
+        .map(|(k, v)| {
+            let (k, v) = (k.to_string_lossy(), v.to_string_lossy());
+            (k.to_ascii_uppercase(), v.into_owned())
+        })
+        .filter(|(k, _)| {
+            !SESSION.contains(&k.as_str()) && !FAMILIES.iter().any(|f| k.starts_with(f))
+        })
+        .collect();
+    all.sort();
+    all
+}
+
 /// Finds a program the way a shell would, except that the current directory is
 /// never searched: a repository must not be able to supply its own `git.exe`.
 pub fn resolve(program: &str) -> Option<PathBuf> {

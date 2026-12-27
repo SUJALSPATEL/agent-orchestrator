@@ -178,6 +178,10 @@ pub struct RunRecord {
     /// An agent changed the settings or hooks of the `.git` it was given.
     #[serde(default)]
     pub metadata_changed: bool,
+    /// Key of the results from before the change, if they were taken from an
+    /// earlier run and have not been repeated here.
+    #[serde(default)]
+    pub reused_baseline: Option<String>,
     #[serde(default)]
     pub review: Option<Review>,
     /// Agents that have written code in this run, for reviewer independence.
@@ -227,6 +231,7 @@ impl RunRecord {
             combined: None,
             change_risk: None,
             metadata_changed: false,
+            reused_baseline: None,
             review: None,
             authors: Vec::new(),
             handoff_file: None,

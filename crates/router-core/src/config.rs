@@ -91,6 +91,9 @@ pub struct Verify {
     /// Also run the checks before the first agent starts, to tell failures the
     /// project already had from those a change causes.
     pub baseline: bool,
+    /// Use passing results of an earlier run if code, commands, programs and
+    /// environment are the same. If the change then fails, they are repeated.
+    pub reuse_baseline: bool,
 }
 
 /// How much to remember. Applies to finished runs only. Unset means forever.
