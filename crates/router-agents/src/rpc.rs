@@ -278,13 +278,10 @@ impl Peer {
     /// Closes the child's input and ends it, forcibly if it lingers.
     pub async fn stop(mut self) {
         drop(self.stdin);
-        if tokio::time::timeout(Duration::from_secs(2), self.child.wait())
-            .await
-            .is_err()
-        {
-            let _ = self.child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await;
-        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        // Also when it has ended: what it started may not have.
+        let _ = self.child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await;
         self.reader.abort();
     }
 }

@@ -113,30 +113,48 @@ impl ProcessSpec {
             }
         };
         let mut end = End::Exited;
+        // Set when both streams have ended, and to stop reading them.
+        let (ended, enough) = (CancellationToken::new(), CancellationToken::new());
+        let read = async {
+            let both = tokio::join!(
+                tail(stdout, self.keep_output, &enough),
+                tail(stderr, self.keep_output, &enough)
+            );
+            ended.cancel();
+            both
+        };
         let supervise = async {
-            tokio::select! {
+            let status = tokio::select! {
                 // The program itself. What it leaves running, such as a build
                 // server, would otherwise make it seem to take forever.
-                status = child.inner_mut().wait() => {
-                    if let Ok(done) = tokio::time::timeout(LEFT_OVER, child.wait()).await {
-                        return done;
-                    }
-                    child.start_kill()?;
-                    let _ = tokio::time::timeout(LEFT_OVER, child.wait()).await;
-                    return status;
-                }
-                () = tokio::time::sleep(timeout) => end = End::TimedOut,
-                () = cancel.cancelled() => end = End::Cancelled,
+                status = child.inner_mut().wait() => Some(status),
+                () = tokio::time::sleep(timeout) => { end = End::TimedOut; None }
+                () = cancel.cancelled() => { end = End::Cancelled; None }
+            };
+            if status.is_some() {
+                let quiet = async {
+                    let _ = child.wait().await;
+                    ended.cancelled().await;
+                };
+                let _ = tokio::time::timeout(LEFT_OVER, quiet).await;
             }
-            child.start_kill()?;
-            child.wait().await
+            // Always, since on Unix nothing tells whether processes are left
+            // whose parent is gone. It fails if there are none.
+            let _ = child.start_kill();
+            let status = match status {
+                Some(status) => {
+                    let _ = tokio::time::timeout(LEFT_OVER, child.wait()).await;
+                    status
+                }
+                None => child.inner_mut().wait().await,
+            };
+            // One that left the group on Unix may hold the streams open.
+            let _ = tokio::time::timeout(LEFT_OVER, ended.cancelled()).await;
+            enough.cancel();
+            status
         };
-        let ((), stdout, stderr, status) = tokio::join!(
-            feed,
-            tail(stdout, self.keep_output),
-            tail(stderr, self.keep_output),
-            supervise
-        );
+        let ((), (stdout, stderr), status) =
+            tokio::join!(feed_until(feed, &enough), read, supervise);
         let status = status.map_err(|source| ProcessError::Io {
             program: self.program.clone(),
             source,
@@ -174,13 +192,30 @@ impl Finished {
     }
 }
 
-async fn tail(stream: Option<impl AsyncRead + Unpin>, keep: usize) -> String {
+async fn feed_until(feed: impl Future<Output = ()>, enough: &CancellationToken) {
+    tokio::select! {
+        () = feed => {}
+        () = enough.cancelled() => {}
+    }
+}
+
+/// Reads until the stream ends or `enough` is set, and keeps the end.
+async fn tail(
+    stream: Option<impl AsyncRead + Unpin>,
+    keep: usize,
+    enough: &CancellationToken,
+) -> String {
     let Some(mut stream) = stream else {
         return String::new();
     };
     let (mut kept, mut dropped) = (VecDeque::<u8>::new(), 0usize);
     let mut buffer = [0u8; 8192];
-    while let Ok(n @ 1..) = stream.read(&mut buffer).await {
+    loop {
+        let read = tokio::select! {
+            read = stream.read(&mut buffer) => read,
+            () = enough.cancelled() => break,
+        };
+        let Ok(n @ 1..) = read else { break };
         kept.extend(&buffer[..n]);
         let excess = kept.len().saturating_sub(keep);
         kept.drain(..excess);

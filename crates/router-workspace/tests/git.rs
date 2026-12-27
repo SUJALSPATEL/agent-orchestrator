@@ -376,15 +376,21 @@ async fn python_sees_the_code_being_checked_first() {
 #[tokio::test]
 async fn processes_left_running_do_not_hold_up_the_result() {
     let dir = tempfile::tempdir().unwrap();
-    let script = "const c = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'inherit', detached: false }); c.unref(); console.log('done'); process.exit(0);";
-    let started = std::time::Instant::now();
-    let done = ProcessSpec::new("node", dir.path())
-        .args(["-e", script])
-        .run(None, Duration::from_secs(50), &CancellationToken::new())
-        .await
-        .unwrap();
-    assert!(done.success() && done.stdout.contains("done"), "{done:?}");
-    assert!(started.elapsed() < Duration::from_secs(20));
+    // On Unix a detached process is in a group of its own.
+    let run = async |detached: bool| {
+        let script = format!(
+            "const c = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {{}}, 40000)'], {{ stdio: 'inherit', detached: {detached} }}); c.unref(); console.log('done'); process.exit(0);"
+        );
+        let started = std::time::Instant::now();
+        let done = ProcessSpec::new("node", dir.path())
+            .args(["-e", &script])
+            .run(None, Duration::from_secs(50), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(done.success() && done.stdout.contains("done"), "{done:?}");
+        assert!(started.elapsed() < Duration::from_secs(20), "{detached}");
+    };
+    tokio::join!(run(false), run(true));
 }
 
 /// As a commit of the user's own would contain it.
