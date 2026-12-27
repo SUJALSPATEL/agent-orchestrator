@@ -212,7 +212,10 @@ impl PermissionPolicy {
         let command = &without_harmless_redirections(command);
         // Substitution hides the real command from the checks below. Ignoring
         // quoting only ever makes this stricter.
-        if ["$(", "`", "<(", ">("].iter().any(|s| command.contains(s)) {
+        let plain = outside_quotes(command);
+        if ["$(", "`", "<(", ">("].iter().any(|s| command.contains(s))
+            || ["$'", "$\""].iter().any(|s| plain.contains(s))
+        {
             return Decision::Deny("command substitution cannot be checked".into());
         }
         let segments: Vec<Vec<&str>> = command
@@ -228,7 +231,10 @@ impl PermissionPolicy {
             .copied()
             .chain(self.deny_commands.iter().map(String::as_str));
         for rule in denied {
-            if segments.iter().any(|words| starts_with_rule(words, rule)) {
+            if segments
+                .iter()
+                .any(|words| denied_by(&unwrapped(words), rule))
+            {
                 return Decision::Deny(format!("'{rule}' is never allowed"));
             }
         }
@@ -238,8 +244,11 @@ impl PermissionPolicy {
         if self.shell == ShellMode::Allow && may_write {
             return Decision::Allow("permitted by permissions.shell = \"allow\"".into());
         }
-        if command.contains('>') {
+        if command.contains('>') || plain.contains('<') {
             return Decision::Deny("redirection is not on the allowlist".into());
+        }
+        if expands(&plain) {
+            return Decision::Deny("braces and groups cannot be checked".into());
         }
         for words in &segments {
             if !self
@@ -296,11 +305,125 @@ fn without_harmless_redirections(command: &str) -> String {
     out + rest
 }
 
+/// What a POSIX shell sees outside of quotes. Opening quotes are kept.
+fn outside_quotes(command: &str) -> String {
+    let mut out = String::new();
+    let mut quote = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some('"') if c == '\\' => _ = chars.next(),
+            Some(_) => {}
+            None => {
+                out.push(c);
+                if matches!(c, '"' | '\'') {
+                    quote = Some(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `{a,b}` and `{1..3}` become several words; parentheses start a subshell.
+fn expands(plain: &str) -> bool {
+    let mut groups = plain.split('{').skip(1);
+    plain.contains(['(', ')'])
+        || groups.any(|g| {
+            let inside = g.split('}').next().unwrap_or(g);
+            inside.contains(',') || inside.contains("..")
+        })
+}
+
+/// Programs that start the one named after them.
+const WRAPPERS: &[&str] = &[
+    "env",
+    "command",
+    "exec",
+    "nohup",
+    "nice",
+    "time",
+    "timeout",
+    "xargs",
+    "sh",
+    "bash",
+    "zsh",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "start",
+];
+
+/// The command without what can be put in front of it, and git without the
+/// options that can be put before the name of its command.
+fn unwrapped<'a>(words: &[&'a str]) -> Vec<&'a str> {
+    let mut words: Vec<&str> = words
+        .iter()
+        .map(|w| w.trim_matches(['(', ')', '{', '}', '"', '\'']))
+        .filter(|w| !w.is_empty())
+        .collect();
+    loop {
+        let Some(first) = words.first() else {
+            return words;
+        };
+        let assignment = first
+            .split_once('=')
+            .is_some_and(|(name, _)| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        let wrapper = WRAPPERS.iter().any(|w| starts_with_rule(&words, w));
+        if !assignment && !wrapper {
+            break;
+        }
+        words.remove(0);
+        let option = |w: &&str| w.starts_with(['-', '/']) || w.parse::<f64>().is_ok();
+        while wrapper && words.first().is_some_and(option) {
+            words.remove(0);
+        }
+    }
+    if starts_with_rule(&words, "git") {
+        const WITH_VALUE: &[&str] = &["-C", "-c", "--git-dir", "--work-tree", "--namespace"];
+        while words.get(1).is_some_and(|w| w.starts_with('-')) {
+            let value = WITH_VALUE.contains(&words[1]) && words.len() > 2;
+            words.drain(1..if value { 3 } else { 2 });
+        }
+    }
+    words
+}
+
+/// Like [`starts_with_rule`], but an option counts wherever it is.
+fn denied_by(words: &[&str], rule: &str) -> bool {
+    let (options, names): (Vec<_>, Vec<_>) =
+        rule.split_whitespace().partition(|w| w.starts_with('-'));
+    starts_with_rule(words, &names.join(" "))
+        && options.iter().all(|o| words[names.len()..].contains(o))
+}
+
 /// Options that make otherwise harmless programs run others or write files.
 /// Git accepts abbreviated options, so these are prefixes.
 const UNSAFE_OPTIONS: &[(&str, &[&str])] = &[
     ("git", &["--ext", "--ou", "--op", "-O"]),
     ("rg", &["--pre", "--hostname-bin"]),
+    (
+        "go",
+        &[
+            "-exec",
+            "--exec",
+            "-toolexec",
+            "--toolexec",
+            "-vettool",
+            "--vettool",
+        ],
+    ),
+    ("cargo", &["--config"]),
+    ("npm", NPM_OPTIONS),
+    ("pnpm", NPM_OPTIONS),
+    ("mypy", &["--python-executable", "--install-types"]),
+];
+const NPM_OPTIONS: &[&str] = &[
+    "--script-shell",
+    "--node-options",
+    "--userconfig",
+    "--globalconfig",
 ];
 
 /// Finds an argument with which an allowed command would leave the workspace.
@@ -308,8 +431,16 @@ fn unsafe_argument(words: &[&str], workspace: &Path) -> Option<String> {
     for (program, options) in UNSAFE_OPTIONS {
         if starts_with_rule(words, program)
             && let Some(word) = words[1..].iter().find(|word| {
-                let word = word.trim_matches(['"', '\'']);
-                options.iter().any(|option| word.starts_with(option))
+                let word: String = word
+                    .chars()
+                    .filter(|c| !matches!(c, '"' | '\'' | '\\' | '^'))
+                    .collect();
+                // `-lOsh` is `-l -Osh`.
+                let joined = starts_with_rule(words, "git grep")
+                    && word.starts_with('-')
+                    && !word.starts_with("--")
+                    && word.contains('O');
+                joined || options.iter().any(|option| word.starts_with(option))
             })
         {
             return Some(format!("{program} may not be used with '{word}'"));
@@ -329,8 +460,27 @@ fn unsafe_argument(words: &[&str], workspace: &Path) -> Option<String> {
         let attached = word.strip_prefix('-').and_then(|w| w.get(1..));
         for path in [Some(word.as_str()), value, attached].into_iter().flatten() {
             let as_path = Path::new(path);
-            if is_secret_file(as_path) {
+            // `HEAD~1` is a commit, but only as long as git looks for one.
+            let commit = starts_with_rule(words, "git")
+                && !words.contains(&"--no-index")
+                && as_path
+                    .file_name()
+                    .is_some_and(|n| is_short_name(&n.to_string_lossy()));
+            if is_secret_file(as_path) && !commit {
                 return Some(format!("'{path}' may contain secrets"));
+            }
+            // A POSIX shell drops the backslashes, Windows takes them as `/`.
+            let unescaped = path.replace('\\', "");
+            if unescaped != path
+                && (is_secret_file(Path::new(&unescaped))
+                    || unescaped.starts_with(['~', '/'])
+                    || unescaped.split('/').any(|part| part == ".."))
+            {
+                return Some(format!("'{word}' is outside the workspace"));
+            }
+            let last = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            if last.starts_with('.') && last.contains(['*', '?', '[']) {
+                return Some(format!("'{path}' may match files with secrets"));
             }
             let leaves = path.starts_with('~')
                 || as_path.has_root()
@@ -386,12 +536,28 @@ fn starts_with_rule(words: &[&str], rule: &str) -> bool {
     })
 }
 
+/// The file that Windows opens for a name: `.ENV::$DATA`, `.env.` and `.env `
+/// are all `.env`.
+fn canonical(name: &str) -> String {
+    let name = name.split(':').next().unwrap_or(name);
+    name.trim_end_matches(['.', ' ']).to_ascii_lowercase()
+}
+
+/// `GIT~1` and `ENV~1.PRO` are other names of files that are not named here.
+fn is_short_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    stem.len() <= 8
+        && stem.rsplit_once('~').is_some_and(|(start, number)| {
+            !start.is_empty() && !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
+        })
+}
+
 /// Files that commonly hold credentials, judged by name alone.
 pub fn is_secret_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    let name = name.to_ascii_lowercase();
+    let name = canonical(name);
     let example = ["example", "sample", "template"]
         .iter()
         .any(|word| name.ends_with(word));
@@ -403,14 +569,14 @@ pub fn is_secret_file(path: &Path) -> bool {
     let extension = [".pem", ".pfx", ".p12", ".keystore", ".jks"]
         .iter()
         .any(|end| name.ends_with(end));
-    (env && !example) || known || extension
+    (env && !example) || known || extension || is_short_name(&name)
 }
 
 fn touches_git(relative: &Path) -> bool {
     relative.components().any(|c| {
         c.as_os_str()
             .to_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+            .is_some_and(|s| canonical(s) == ".git" || is_short_name(s))
     })
 }
 
@@ -507,6 +673,16 @@ mod tests {
         for name in [".env", "a/.ENV.production", "server.pem", "keys/id_rsa"] {
             assert!(is_secret_file(Path::new(name)), "{name}");
         }
+        for name in [
+            ".env::$DATA",
+            ".env.",
+            ".ENV ",
+            "ENV~1",
+            "a/ENV~1.PRO",
+            "GIT-CR~1",
+        ] {
+            assert!(is_secret_file(Path::new(name)), "{name}");
+        }
         for name in [".env.example", "environment.ts", "keyboard.rs", ".envrc.md"] {
             assert!(!is_secret_file(Path::new(name)), "{name}");
         }
@@ -541,6 +717,10 @@ mod tests {
             "git ls-files --exclude-standard",
             "npm test 2>&1 | tail -20",
             "cat a b 2>/dev/null; git status 2> /dev/null",
+            r"rg 'x\.unwrap\(' src",
+            r"cat src\main.rs",
+            "git show HEAD@{1}",
+            "go test ./... -run TestExec",
         ] {
             assert!(run(command), "{command}");
         }
@@ -564,6 +744,23 @@ mod tests {
             "cat a >&b",
             "git log --ext-diff",
             "cat .env",
+            "cat < ../x",
+            "cat {/etc/passwd,a}",
+            "(cat a)",
+            r"cat .\./.\./x",
+            r"cat \/etc/passwd",
+            r"cat .e\nv",
+            "cat .en*",
+            "cat $'/etc/passwd'",
+            "git grep -lOsh x",
+            r"rg --p\re=sh x",
+            "go test -exec sh ./...",
+            "go vet --vettool=x",
+            "go build -toolexec=x",
+            "cargo test --config x.toml",
+            "npm test --script-shell=x",
+            "cat ENV~1",
+            "git diff --no-index ENV~1 a",
             "cat config/.env.local",
         ] {
             assert!(!run(command), "{command}");
@@ -580,6 +777,15 @@ mod tests {
         assert!(write("src/main.rs".into()) && write(root().join("a/../b.txt")));
         assert!(!write("../escape".into()) && !write(root().join("../../x")));
         assert!(!write(".git/hooks/pre-commit".into()) && !write("a/../.git".into()));
+        for name in [
+            ".git::$INDEX_ALLOCATION/config",
+            ".git./config",
+            ".GIT /config",
+            "GIT~1/config",
+        ] {
+            assert!(!write(name.into()), "{name}");
+        }
+        assert!(write("src/file~1x.rs".into()) && write(".gitignore".into()));
         assert!(
             !p.decide(&Action::Write { path: "a".into() }, &root(), false)
                 .allowed()
@@ -624,6 +830,12 @@ mod tests {
             r"C:\Git\git.exe push",
             "ls && git reset --hard",
             "sudo ls",
+            "git -C . push",
+            "git -c a=b --no-pager push",
+            "env X=1 git push",
+            "(git push)",
+            "bash -c 'git push'",
+            "git reset HEAD~1 --hard",
         ] {
             assert!(!shell(&p, bad, true), "{bad}");
         }

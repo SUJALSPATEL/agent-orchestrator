@@ -221,9 +221,14 @@ async fn perform(tool: Tool, task: &AgentTask, context: &AgentContext) -> Result
             detail,
         });
     };
+    let inside = |path: &Option<String>| {
+        let path = PathBuf::from(path.as_deref().unwrap_or("."));
+        allow(Action::Read { path })
+    };
     match tool {
         Tool::ListFiles { path } => {
             show("list_files", path.clone().unwrap_or_default());
+            inside(&path)?;
             let args = [
                 "ls-files",
                 "--cached",
@@ -235,6 +240,7 @@ async fn perform(tool: Tool, task: &AgentTask, context: &AgentContext) -> Result
         }
         Tool::Search { pattern, path } => {
             show("search", pattern.clone());
+            inside(&path)?;
             let args = ["grep", "-n", "-I", "--untracked", "-E", "-e", &pattern];
             git(task, context, &args, path.as_deref()).await
         }
@@ -329,8 +335,22 @@ async fn git(
         .args(["-c", "core.quotepath=off", "-c", "core.fsmonitor=false"])
         .args(args.iter().copied());
     if let Some(path) = path.filter(|p| !p.is_empty()) {
-        resolve_inside(&task.cwd, Path::new(path))?;
         spec = spec.args(["--", path]);
+    } else {
+        spec = spec.args(["--", "."]);
+    }
+    if args.first() == Some(&"grep") {
+        // Their names are refused elsewhere; here it is the content.
+        let secret = [
+            ".env",
+            ".env.*",
+            "*.pem",
+            "*.pfx",
+            "*.p12",
+            "id_rsa",
+            "id_ed25519",
+        ];
+        spec = spec.args(secret.map(|name| format!(":(exclude,icase,glob)**/{name}")));
     }
     let done = spec
         .run(None, Duration::from_secs(60), &context.cancel)

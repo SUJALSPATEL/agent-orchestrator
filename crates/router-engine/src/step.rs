@@ -349,7 +349,7 @@ impl Driver<'_> {
             tokio::select! {
                 report = &mut work => break report,
                 Some(event) = events.recv() => log.record(event).await?,
-                _ = flush.tick() => log.flush().await?,
+                _ = flush.tick() => log.flush_words().await?,
                 () = &mut deadline, if !timed_out => {
                     timed_out = true;
                     cancel.cancel();
@@ -484,10 +484,33 @@ impl StepLog<'_, '_> {
         let (_, pending) = self.pending.get_or_insert_with(|| (thought, String::new()));
         pending.push_str(&text);
         if pending.len() >= FLUSH_BYTES {
-            self.flush().await
+            self.flush_words().await
         } else {
             Ok(())
         }
+    }
+
+    /// Stores everything but the last word, which may be the first half of a
+    /// secret that would not be recognised.
+    async fn flush_words(&mut self) -> Phase {
+        let Some((thought, text)) = &mut self.pending else {
+            return Ok(());
+        };
+        let end = text
+            .rfind(char::is_whitespace)
+            .filter(|_| text.len() < 4 * FLUSH_BYTES);
+        let Some(end) = end else {
+            return if text.len() < 4 * FLUSH_BYTES {
+                Ok(())
+            } else {
+                self.flush().await
+            };
+        };
+        let kind = *thought;
+        let rest = text.split_off(end);
+        self.flush().await?;
+        self.pending = Some((kind, rest));
+        Ok(())
     }
 
     async fn flush(&mut self) -> Phase {

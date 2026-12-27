@@ -124,7 +124,14 @@ impl AgentContext {
 
     /// Decides on an action and records the decision.
     pub(crate) fn authorize(&self, task: &AgentTask, action: Action) -> Decision {
-        let decision = self.policy.decide(&action, &task.cwd, task.may_write);
+        let mut decision = self.policy.decide(&action, &task.cwd, task.may_write);
+        if let Action::Read { path } | Action::Write { path } = &action
+            && decision.allowed()
+            && let Err(why) = tools::safe_path(&task.cwd, path)
+        {
+            // Through a link, which cannot be told from the path.
+            decision = Decision::Deny(why);
+        }
         self.emit(AgentEvent::Permission {
             action,
             decision: decision.clone(),

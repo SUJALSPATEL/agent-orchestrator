@@ -46,8 +46,13 @@ impl Redactor {
         Self::new(
             std::env::vars_os()
                 .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-                .filter(|(k, _)| is_secret_name(k) || extra_names.contains(k))
-                .map(|(_, v)| v),
+                .filter_map(|(k, v)| {
+                    if is_secret_name(&k) || extra_names.contains(&k) {
+                        Some(v)
+                    } else {
+                        password_in(&v).map(String::from)
+                    }
+                }),
         )
     }
 
@@ -60,6 +65,14 @@ impl Redactor {
         }
         mask_shaped(&out)
     }
+}
+
+/// The password in `scheme://user:password@host`.
+fn password_in(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let place = rest.split(['/', '?']).next()?;
+    let (login, _) = place.rsplit_once('@')?;
+    login.split_once(':').map(|(_, password)| password)
 }
 
 /// Whether an environment variable name suggests that its value is a secret.
@@ -77,6 +90,9 @@ pub fn is_secret_name(name: &str) -> bool {
     ]
     .iter()
     .any(|part| name.contains(part))
+        || ["_KEY", "_PASS", "_PAT", "_PWD", "_PASSPHRASE", "_COOKIE"]
+            .iter()
+            .any(|end| name.ends_with(end))
 }
 
 fn mask_shaped(text: &str) -> String {
@@ -113,6 +129,10 @@ mod tests {
     #[test]
     fn recognises_secret_variable_names() {
         assert!(is_secret_name("AGENTROUTER_API_KEY") && is_secret_name("gh_token"));
+        assert!(is_secret_name("STRIPE_KEY") && is_secret_name("AZURE_DEVOPS_EXT_PAT"));
+        assert_eq!(password_in("postgres://me:hunter2@db/x"), Some("hunter2"));
+        assert_eq!(password_in("https://example.com/a:b@c"), None);
+        assert!(!is_secret_name("OLDPWD") && !is_secret_name("KEYBOARD"));
         assert!(!is_secret_name("PATH") && !is_secret_name("CARGO_HOME"));
     }
 }

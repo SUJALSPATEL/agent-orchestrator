@@ -326,6 +326,35 @@ async fn model_agent_edits_files_through_checked_tools() {
 }
 
 #[tokio::test]
+async fn searching_does_not_reveal_files_that_may_not_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let init = router_workspace::ProcessSpec::new("git", dir.path()).args(["init", "-q"]);
+    let never = CancellationToken::new();
+    init.run(None, Duration::from_secs(30), &never)
+        .await
+        .unwrap();
+    std::fs::create_dir(dir.path().join("a")).unwrap();
+    for name in [".env", "a/.env.local", "a/code.js"] {
+        std::fs::write(dir.path().join(name), "needle\n").unwrap();
+    }
+    let (agent, script) = model_agent(vec![
+        call("search", json!({"pattern": "needle"})),
+        call("search", json!({"pattern": "needle", "path": ".env"})),
+        call("search", json!({"pattern": "needle", "path": "../"})),
+        say("done"),
+    ]);
+    let (context, _events) = context();
+    agent
+        .run(&task(dir.path(), "look", false), &context)
+        .await
+        .result
+        .unwrap();
+    let found = results(&script);
+    assert!(found[0].contains("a/code.js") && !found[0].contains(".env"));
+    assert!(found[1].contains("not permitted") && found[2].contains("not permitted"));
+}
+
+#[tokio::test]
 async fn read_only_tasks_cannot_write_even_if_the_model_tries() {
     let dir = tempfile::tempdir().unwrap();
     let (agent, script) = model_agent(vec![
