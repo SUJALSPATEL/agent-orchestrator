@@ -5,7 +5,8 @@ your user. Use a virtual machine or container for repositories or agents you do 
 
 ## What is protected
 
-- **Your branch.** Agents work in a worktree outside your repository. Integration needs your
+- **Your branch.** Agents work in a directory outside your repository, with a throwaway
+  `.git` of its own. Nothing they do to it is trusted or read back. Integration needs your
   approval, applies only to the exact content that was checked (combined with newer commits
   of your branch, if there are any), and refuses to overwrite
   uncommitted changes. The program pushes only
@@ -28,6 +29,19 @@ your user. Use a virtual machine or container for repositories or agents you do 
   address contains the token: do not share it.
 
 There is no telemetry. Repository contents go only to agents you enabled.
+
+## What a passed check does not prove
+
+The code being checked runs in the same process as the tests, so a change can imitate a
+result: print the expected lines and exit with 0 before the tests start. Changes to tests, to
+their configuration and to the scripts that run them are detected and tried in their original
+form, and a changed number of tests is noticed, but code that deceives its own tests on purpose
+can only be found by reading it. A passed check means that nothing contradicts the change. Look
+at the diff before you approve.
+
+`router` makes its commits without your `pre-commit` and `commit-msg` hooks. If one of them
+enforces something, add its command to `verify.commands`. When an approved change arrives in
+your branch or is published, git runs `post-merge` and `pre-push` as usual.
 
 ## Differences between agents
 

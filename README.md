@@ -66,7 +66,7 @@ router approve 1a2b3c4d --pr    # open a pull request instead of merging here
 | `run TASK` | Start; `--plan`, `--review`, `--profile economy`, `--role reviewer`, `--agent codex`, `--assign reviewer=claude`, `--max-cost 2` |
 | `runs`, `inspect`, `logs -f`, `diff` | Look at runs |
 | `approve`, `revise -m "..."`, `reject` | Decide about a plan or a finished change (`approve --accept-concerns` if the checks leave doubts) |
-| `resume`, `cancel`, `clean`, `prune` | Continue, stop, remove finished workspaces, or delete old history |
+| `resume`, `cancel`, `clean`, `prune` | Continue (`--max-cost 5` raises the limit), stop, remove finished workspaces, or delete old history |
 | `agents`, `providers`, `stats`, `doctor` | Availability, cost and reliability |
 | `quota` | How much of your Claude and Codex limits is used up |
 | `config`, `config path`, `config trust` | Show settings, or accept a project's settings |
@@ -93,4 +93,5 @@ to install and sign in to. Tested with a stand-in, not yet with the real one.
 - [Agents: what is supported, and what has been tested](docs/agents.md)
 - [Security: what is protected and what is not](docs/security.md)
 - [Architecture and development](docs/architecture.md)
-- [Worker protocol](protocol/worker-v1.md) and [Python workers and benchmarks](workers/python/README.md)
+- [Benchmarks: is a workflow better than one strong agent?](workers/python/README.md#benchmarks)
+- [Worker protocol](protocol/worker-v1.md) and [Python workers](workers/python/README.md)

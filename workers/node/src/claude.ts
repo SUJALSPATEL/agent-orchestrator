@@ -1,5 +1,5 @@
 import type { HookCallback, Options, PermissionResult, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
-import { capture, findProgram, stringOption } from "./programs.ts";
+import { capture, findProgram, hasBundledClaude, stringOption } from "./programs.ts";
 import type { Action, Agent, AgentOffer, ErrorKind, RunContext, RunParams, RunResult } from "./protocol.ts";
 import { claudeWindow } from "./quota.ts";
 import { errorMessage } from "./rpc.ts";
@@ -215,6 +215,7 @@ export const claude: Agent = {
     }
     const program = executable(options);
     if (!program) {
+      if (!hasBundledClaude()) return { ...offer, detail: "Claude Code was not found; install it, or set options.executable" };
       return { ...offer, available: true, authenticated: null, detail: "using the version bundled with the SDK" };
     }
     const [version, status] = await Promise.all([

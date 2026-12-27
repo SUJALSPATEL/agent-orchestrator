@@ -252,7 +252,7 @@ impl Session {
             match setup::ask(question)?.to_ascii_lowercase().as_str() {
                 "a" | "approve" if !planning && run.open_concerns().is_some() => {
                     let answer = setup::ask(
-                        "The checks leave open whether this change is right. Type \"accept\" to integrate it anyway: ",
+                        "The points above leave open whether this change is right. Type \"accept\" to integrate it anyway: ",
                     )?;
                     if answer.eq_ignore_ascii_case("accept") {
                         return Ok(Some(Choice::ApproveDespiteConcerns));

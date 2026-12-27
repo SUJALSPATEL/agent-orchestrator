@@ -62,7 +62,7 @@ enum Command {
     /// Approve a plan, or integrate a finished change
     Approve {
         run: String,
-        /// Approve although the checks leave open whether the change is right
+        /// Approve although checks or review leave open whether the change is right
         #[arg(long)]
         accept_concerns: bool,
         /// Push the change as a branch and open a pull request instead of

@@ -38,6 +38,19 @@ export function bundledCodex(): string | undefined {
   }
 }
 
+/** Whether the SDK brought its own Claude Code, which installations may skip. */
+export function hasBundledClaude(): boolean {
+  try {
+    const sdk = createRequire(import.meta.url).resolve("@anthropic-ai/claude-agent-sdk");
+    // Beside the SDK, or where npm puts packages that several others share.
+    const name = `@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}`;
+    const folders = createRequire(sdk).resolve.paths(name) ?? [];
+    return folders.some((folder) => existsSync(join(folder, name)) || existsSync(join(folder, `${name}-musl`)));
+  } catch {
+    return false;
+  }
+}
+
 /** Finds the native Codex binary inside a global npm installation. */
 export function findNpmCodex(): string | undefined {
   const own = codexPackage();
