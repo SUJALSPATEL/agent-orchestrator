@@ -361,7 +361,12 @@ impl Driver<'_> {
         let resumed = resume_session.clone();
         let task = AgentTask {
             role,
-            prompt: prompt.full.clone(),
+            prompt: if settings.adapter == Adapter::Manual {
+                // It becomes a file, and is probably pasted somewhere.
+                engine.store.redactor().redact(&prompt.full)
+            } else {
+                prompt.full.clone()
+            },
             continued_prompt,
             cwd: tree.root().to_path_buf(),
             may_write: role.writes(),

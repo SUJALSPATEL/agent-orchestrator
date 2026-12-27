@@ -212,6 +212,14 @@ impl Store {
         }
     }
 
+    /// The same database, with other secrets to keep out of it.
+    pub fn redacting_with(&self, redactor: Redactor) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            redactor: Arc::new(redactor),
+        }
+    }
+
     pub fn redactor(&self) -> &Redactor {
         &self.redactor
     }

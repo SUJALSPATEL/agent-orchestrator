@@ -150,10 +150,12 @@ impl Workspace {
     pub async fn reset_metadata(&self, branch: &str, base: &str) -> Result<()> {
         let dir = self.root().join(".git");
         delete(&dir)?;
-        let format = self
-            .repo
-            .line(&["rev-parse", "--show-object-format"])
-            .await?;
+        let facts = ["--show-object-format", "--git-path", "objects"];
+        let facts = [&["rev-parse"], &facts[..], &["--git-path", "shallow"]].concat();
+        let facts = self.repo.line(&facts).await?;
+        let mut facts = facts.lines();
+        let mut fact = || facts.next().unwrap_or_default();
+        let (format, objects, shallow) = (fact(), fact(), fact());
         // Without the user's template, which may bring hooks along.
         self.repo
             .git(&[
@@ -165,14 +167,13 @@ impl Workspace {
                 &self.root().to_string_lossy(),
             ])
             .await?;
-        let objects = self.repo.git_path("objects").await?;
+        let objects = self.repo.root().join(objects);
         let objects = objects.to_string_lossy().replace('\\', "/");
         write(
             &dir.join("objects/info/alternates"),
             format!("{}\n", objects.trim_start_matches("//?/")),
         )?;
-        let shallow = self.repo.git_path("shallow").await?;
-        if let Ok(text) = std::fs::read(&shallow) {
+        if let Ok(text) = std::fs::read(self.repo.root().join(shallow)) {
             write(&dir.join("shallow"), text)?;
         }
         // Versions are often derived from tags.

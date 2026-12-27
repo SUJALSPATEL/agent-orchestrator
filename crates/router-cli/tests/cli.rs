@@ -147,4 +147,17 @@ fn mistakes_are_explained() {
         code == Some(1) && text.contains("router init") && text.contains("git"),
         "{text}"
     );
+
+    // A mistake in the configuration does not keep one from looking for it.
+    let (_, places) = world.router(&["config", "path"]);
+    let file = places.lines().next().unwrap();
+    let file = file.trim_start_matches("Configuration: ").trim();
+    std::fs::create_dir_all(std::path::Path::new(file).parent().unwrap()).unwrap();
+    std::fs::write(file, "[limits]\nmax_cots = 3\n").unwrap();
+    assert!(world.router(&["runs"]).1.contains("line 2, `max_cots`"));
+    let (code, text) = world.router(&["doctor"]);
+    assert!(
+        code == Some(1) && text.contains("line 2, `max_cots`") && text.contains("database"),
+        "{text}"
+    );
 }

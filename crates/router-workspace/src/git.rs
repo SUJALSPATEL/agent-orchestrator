@@ -4,6 +4,7 @@
 //! which moves the branch to a commit that has already been checked, or refuses.
 
 use crate::process::{Finished, ProcessError, ProcessSpec, resolve};
+use router_core::permission::is_secret_file;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -215,15 +216,38 @@ impl Repo {
     }
 
     /// The user's uncommitted changes to tracked files.
+    /// What differs from the last commit, new files included. Those that look
+    /// like they hold secrets are left out, because nobody chose to share them.
     pub async fn uncommitted_diff(&self) -> Result<String> {
-        self.git(&[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "HEAD",
-        ])
-        .await
+        let new = self
+            .git(&["ls-files", "--others", "--exclude-standard", "-z"])
+            .await?;
+        let new: String = new
+            .split_terminator('\0')
+            .filter(|p| !p.ends_with('/') && !is_secret_file(Path::new(p)))
+            .map(|p| format!("{p}\0"))
+            .collect();
+        // The user's own index stays as it is.
+        let index = self.git_dir().await?.join("router-review-index");
+        let own = self.git_path("index").await?;
+        if std::fs::copy(own, &index).is_err() {
+            self.git_with(&["read-tree", "HEAD"], None, Some(&index))
+                .await?;
+        }
+        let diff = async {
+            if !new.is_empty() {
+                let add = ["--literal-pathspecs", "add", "--intent-to-add"];
+                let from = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+                let add = [&add[..], &from].concat();
+                self.git_with(&add, Some(&new), Some(&index)).await?;
+            }
+            let shown = ["--no-ext-diff", "--no-textconv", "--no-color", "HEAD"];
+            self.git_with(&[&["diff"], &shown[..]].concat(), None, Some(&index))
+                .await
+        };
+        let diff = diff.await;
+        let _ = std::fs::remove_file(&index);
+        diff
     }
 
     pub async fn last_commit_diff(&self) -> Result<String> {
@@ -376,6 +400,13 @@ impl Repo {
             .try_git(&["rev-parse", "--quiet", "--verify", &name])
             .await?;
         Ok(done.success().then(|| done.stdout.trim().to_string()))
+    }
+
+    pub async fn resolves(&self, reference: &str) -> Result<bool> {
+        let done = self
+            .try_git(&["rev-parse", "--quiet", "--verify", reference])
+            .await?;
+        Ok(done.success())
     }
 
     pub async fn tree_of(&self, commit: &str) -> Result<String> {

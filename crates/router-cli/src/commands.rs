@@ -31,8 +31,15 @@ pub async fn execute(cli: Cli) -> Outcome {
         Some(path) => std::path::absolute(path)?,
         None => std::env::current_dir()?,
     };
+    let paths = Paths::from_env()?;
     let s = Session {
-        app: App::open(Paths::from_env()?).await?,
+        app: match cli.command {
+            Command::Doctor
+            | Command::Config {
+                action: Some(ConfigAction::Path),
+            } => App::open_to_examine(paths).await?,
+            _ => App::open(paths).await?,
+        },
         directory,
         json: cli.json,
     };
@@ -42,9 +49,9 @@ pub async fn execute(cli: Cli) -> Outcome {
         Command::Inspect { run } => s.inspect(&run).await,
         Command::Logs { run, follow } => s.logs(&run, follow).await,
         Command::Diff { run } => s.diff(&run).await,
-        Command::Resume { run } => {
+        Command::Resume { run, max_cost } => {
             let (run, engine) = s.find(&run).await?;
-            let execution = engine.resume(run.id).await?;
+            let execution = engine.resume_with(run.id, max_cost).await?;
             Box::pin(s.drive(&engine, execution, s.interactive(false))).await
         }
         Command::Cancel { run } => {
@@ -55,7 +62,7 @@ pub async fn execute(cli: Cli) -> Outcome {
                 if done {
                     "Cancelled. Its workspace is kept; `router resume` continues it."
                 } else {
-                    "The run is already finished."
+                    "The run has already come to an end."
                 }
             );
             Ok(ExitCode::SUCCESS)
@@ -638,7 +645,9 @@ impl Session {
     async fn config(&self, action: ConfigAction) -> Outcome {
         match action {
             ConfigAction::Show => {
-                let mut config = self.app.config(Some(&self.directory)).await?.config;
+                let root = router_workspace::Repo::discover(&self.directory).await;
+                let root = root.as_ref().map_or(self.directory.as_path(), |r| r.root());
+                let mut config = self.app.config(Some(root)).await?.config;
                 // Header values may contain credentials.
                 for provider in config.providers.values_mut() {
                     provider

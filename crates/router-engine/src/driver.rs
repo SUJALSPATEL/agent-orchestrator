@@ -796,6 +796,13 @@ impl<'a> Driver<'a> {
             .commit_on_branch(&info.branch, &info.base_commit, &tree, &title)
             .await?;
         let (remote, base) = repo.upstream(target).await?;
+        let known = format!("refs/remotes/{remote}/{base}");
+        if repo.resolves(&known).await? && !repo.contains(&known, &info.base_commit).await? {
+            return Err(GitError::Refused(format!(
+                "'{target}' has commits that are not on {remote} as far as is known here, and the pull request would contain them; push or fetch them first"
+            ))
+            .into());
+        }
         // Asked first: a branch that is published without a pull request
         // would be a surprise.
         let github = GitHub {

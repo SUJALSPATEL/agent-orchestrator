@@ -51,7 +51,12 @@ enum Command {
     /// Show the changes made by a run
     Diff { run: String },
     /// Continue a stopped, interrupted or manually completed run
-    Resume { run: String },
+    Resume {
+        run: String,
+        /// New limit in US dollars for the whole run, including what it has cost already
+        #[arg(long)]
+        max_cost: Option<f64>,
+    },
     /// Stop a run; its workspace is kept
     Cancel { run: String },
     /// Approve a plan, or integrate a finished change

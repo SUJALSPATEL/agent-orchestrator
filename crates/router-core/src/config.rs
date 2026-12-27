@@ -294,7 +294,10 @@ impl Config {
                 .try_into::<Config>()
                 .map_err(|e| ConfigError::Parse {
                     origin: origin.clone(),
-                    message: e.message().to_string(),
+                    message: match place_of(&e, text) {
+                        Some(place) => format!("{place}: {}", e.message()),
+                        None => e.message().to_string(),
+                    },
                 })?;
         }
         let config: Config = merged.try_into().map_err(|e| ConfigError::Parse {
@@ -522,6 +525,17 @@ fn is_loopback(url: &str) -> bool {
         || matches!(host.split(':').next(), Some("localhost" | "127.0.0.1"))
 }
 
+/// Line and key of a mistake. Merged layers do not know them any more, but the
+/// layer on its own usually fails in the same way. The value is not repeated,
+/// because it may be a secret.
+fn place_of(error: &toml::de::Error, text: &str) -> Option<String> {
+    let own = toml::from_str::<Config>(text).err()?;
+    let start = own.span()?.start;
+    let line = text.get(..start)?.matches('\n').count();
+    let key = text.lines().nth(line)?.split('=').next()?.trim();
+    (own.message() == error.message()).then(|| format!("line {}, `{key}`", line + 1))
+}
+
 fn parse_table(origin: &str, text: &str) -> Result<toml::Table, ConfigError> {
     text.parse::<toml::Table>().map_err(|e| ConfigError::Parse {
         origin: origin.into(),
@@ -543,6 +557,18 @@ fn merge(base: &mut toml::Table, layer: toml::Table) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mistakes_are_located_without_repeating_values() {
+        let text = "default_profile = \"economy\"\n\n[server]\nport = \"hunter2\"\n";
+        let error = load(text).unwrap_err().to_string();
+        assert!(error.starts_with("test.toml: line 4, `port`: "), "{error}");
+        let error = load("[limits]\nmax_cots = 3\n").unwrap_err().to_string();
+        assert!(
+            error.contains("line 2, `max_cots`: unknown field"),
+            "{error}"
+        );
+    }
 
     fn load(text: &str) -> Result<Config, ConfigError> {
         Config::load(&[("test.toml".into(), text.into())])
@@ -612,6 +638,9 @@ mod tests {
             let mut merged = toml::Table::new();
             for example in examples {
                 let text = example.split("```").next().unwrap_or_default();
+                if text.contains("[[tasks]]") {
+                    continue; // A suite of the benchmark.
+                }
                 merge(&mut merged, parse_table("example", text).unwrap());
             }
             Config::load(&[("guide".into(), merged.to_string())]).unwrap();

@@ -337,6 +337,22 @@ async fn a_run_interrupted_by_a_crash_continues_from_its_last_phase() {
         "a live process is left alone: {busy}"
     );
 
+    // Cancelling waits for whoever holds the lease, and takes over if that
+    // process turns out to be dead.
+    let mut other = router_core::RunRecord::new(world.request("Add sorting"));
+    let dead = world.store.create_run(&other).await.unwrap();
+    let moved = world
+        .store
+        .transition(&dead, &mut other, RunState::Discovering, None);
+    moved.await.unwrap();
+    let (cancelled, ()) = tokio::join!(engine.cancel(other.id), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        world.store.release(&dead).await.unwrap();
+    });
+    assert!(cancelled.unwrap());
+    let other = world.store.get_run(other.id).await.unwrap().run;
+    assert_eq!(other.state, RunState::Cancelled);
+
     // A dead process stops holding its lease.
     world.store.release(&lease).await.unwrap();
     assert!(world.store.get_run(run.id).await.unwrap().interrupted);

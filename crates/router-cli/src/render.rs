@@ -296,7 +296,9 @@ pub fn run_line(view: &RunView) -> String {
     format!(
         "{}  {}  {status}  {task}",
         run.short_id(),
-        run.created_at.format("%Y-%m-%d %H:%M")
+        run.created_at
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
     )
 }
 

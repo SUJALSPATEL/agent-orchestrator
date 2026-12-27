@@ -492,3 +492,22 @@ async fn timeouts_and_cancellation_end_the_process() {
     assert_eq!(done.end, End::Cancelled);
     assert!(!done.success() && started.elapsed() < Duration::from_secs(20));
 }
+
+#[tokio::test]
+async fn new_files_are_among_the_uncommitted_changes_but_secrets_are_not() {
+    let f = fixture().await;
+    let root = f.repo.root();
+    let status = git(root, &["status", "--porcelain"]).await;
+    assert_eq!(f.repo.uncommitted_diff().await.unwrap(), "");
+    std::fs::write(root.join("new [1] é.txt"), "added\n").unwrap();
+    std::fs::write(root.join(".env"), "KEY=hunter2\n").unwrap();
+    let diff = f.repo.uncommitted_diff().await.unwrap();
+    assert!(diff.contains("+added"), "{diff}");
+    assert!(!diff.contains("hunter2"), "{diff}");
+    // Neither staged nor otherwise remembered.
+    let staged = git(root, &["diff", "--cached", "--name-only"]).await;
+    assert_eq!(staged, "");
+    std::fs::remove_file(root.join("new [1] é.txt")).unwrap();
+    std::fs::remove_file(root.join(".env")).unwrap();
+    assert_eq!(git(root, &["status", "--porcelain"]).await, status);
+}

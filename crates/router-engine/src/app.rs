@@ -83,9 +83,21 @@ pub struct App {
 
 impl App {
     pub async fn open(paths: Paths) -> Result<Self, EngineError> {
+        let config = load(&[&paths.config_file])?.0;
+        Self::with(paths, &config).await
+    }
+
+    /// Also works if the configuration does not, to find out why.
+    pub async fn open_to_examine(paths: Paths) -> Result<Self, EngineError> {
+        match load(&[&paths.config_file]) {
+            Ok((config, _)) => Self::with(paths, &config).await,
+            Err(_) => Self::with(paths, &Config::default()).await,
+        }
+    }
+
+    async fn with(paths: Paths, config: &Config) -> Result<Self, EngineError> {
         create_private_dir(&paths.data)
             .map_err(|e| EngineError::Setup(format!("{}: {e}", paths.data.display())))?;
-        let config = load(&[&paths.config_file])?.0;
         let redactor = Redactor::from_env(&config.secret_env_names());
         let store = Store::open(&paths.database(), redactor).await?;
         Ok(Self { paths, store })
@@ -161,8 +173,10 @@ impl App {
             );
         }
         let registry = self.registry(&loaded.config);
+        // The project may name further variables that hold secrets.
+        let redactor = Redactor::from_env(&loaded.config.secret_env_names());
         Ok(Engine::new(
-            self.store.clone(),
+            self.store.redacting_with(redactor),
             Arc::new(loaded.config),
             registry,
             self.paths.worktrees(),

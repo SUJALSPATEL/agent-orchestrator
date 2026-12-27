@@ -12,6 +12,7 @@ use router_workspace::{GitError, Repo, Workspace, git::ChangedFile, workspace};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -148,8 +149,24 @@ impl Engine {
     /// Prepares to continue a stopped or interrupted run, or one whose manual
     /// work is finished.
     pub async fn resume(&self, id: Uuid) -> Result<Execution, EngineError> {
+        self.resume_with(id, None).await
+    }
+
+    /// Like [`resume`](Self::resume), with another limit for the cost of the
+    /// whole run, what it has cost so far included.
+    pub async fn resume_with(
+        &self,
+        id: Uuid,
+        max_cost_usd: Option<f64>,
+    ) -> Result<Execution, EngineError> {
+        if max_cost_usd.is_some_and(|c| !c.is_finite() || c < 0.0) {
+            return Err(EngineError::Invalid(
+                "the limit must not be negative".into(),
+            ));
+        }
         let lease = self.take(id).await?;
         let mut run = self.store.get_run(id).await?.run;
+        run.request.max_cost_usd = max_cost_usd.or(run.request.max_cost_usd);
         let prepared = async {
             match run.state {
                 state if state.is_active() => {
@@ -253,6 +270,8 @@ impl Engine {
                 )));
             }
         };
+        // Whatever stopped it before has been decided on.
+        run.error = None;
         let approved = matches!(next, Implementing | Integrating);
         self.store.transition(lease, run, next, None).await?;
         let covers = next == Integrating;
@@ -306,8 +325,13 @@ impl Engine {
     /// Stops a run. Returns false if it was already finished.
     pub async fn cancel(&self, id: Uuid) -> Result<bool, EngineError> {
         // Whoever is driving the run cancels it, so that agents are ended too.
-        if self.store.request_cancel(id).await? {
-            return Ok(true);
+        // If that process has died, nobody will: then its lease runs out.
+        while self.store.request_cancel(id).await? {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let state = self.store.get_run(id).await?.run.state;
+            if !state.is_active() {
+                return Ok(state == RunState::Cancelled);
+            }
         }
         let lease = self.take(id).await?;
         let mut run = self.store.get_run(id).await?.run;

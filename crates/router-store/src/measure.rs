@@ -71,7 +71,7 @@ pub struct Stats {
     pub first_attempt_failure_rate: Option<f64>,
     /// Share of reviews that did not approve.
     pub review_defect_rate: Option<f64>,
-    /// Share of final decisions that accepted the change.
+    /// Share of changes that were accepted in the end, of those decided on.
     pub acceptance_rate: Option<f64>,
 }
 
@@ -122,7 +122,9 @@ impl Store {
                 .rate("SELECT avg(failed) FROM (SELECT max(NOT passed) AS failed FROM test_results WHERE attempt = 1 AND stage = 'change' GROUP BY run_id)")
                 .await?,
             review_defect_rate: self.rate("SELECT avg(verdict = 'request_changes') FROM reviews").await?,
-            acceptance_rate: self.rate("SELECT avg(approved) FROM decisions WHERE gate = 'final'").await?,
+            acceptance_rate: self
+                .rate("SELECT avg(approved) FROM decisions WHERE id IN (SELECT max(id) FROM decisions WHERE gate = 'final' GROUP BY run_id)")
+                .await?,
         })
     }
 

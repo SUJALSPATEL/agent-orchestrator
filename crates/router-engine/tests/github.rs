@@ -107,3 +107,26 @@ async fn an_issue_is_quoted_and_not_obeyed() {
     assert!(request.contains("--title Pagination is missing"));
     assert!(request.contains("Closes #12."));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commits_that_were_never_pushed_are_not_published_along() {
+    let (world, config) = with_remote().await;
+    world.put("private.txt", "not yet for others\n");
+    world.commit("Unfinished thoughts").await;
+    let engine = world.engine(vec![Arc::new(capable()), Arc::new(capable())], &config);
+    let run = world.run(&engine, world.request("Add pagination")).await;
+    let open = Choice::PullRequest {
+        accept_concerns: false,
+    };
+    let run = decide(&engine, run.id, open.clone()).await;
+    assert_eq!(run.state, RunState::AwaitingFinalApproval);
+    let error = run.error.unwrap();
+    assert!(error.contains("push or fetch them first"), "{error}");
+    let remote = world.dir.path().join("remote.git");
+    let branches = git(&remote, &["branch", "--format=%(refname:short)"]).await;
+    assert_eq!(branches.trim(), "main");
+
+    git(&world.repo, &["push", "-q", "origin", "main"]).await;
+    let run = decide(&engine, run.id, open).await;
+    assert_eq!(run.state, RunState::Completed, "{:?}", run.error);
+}
