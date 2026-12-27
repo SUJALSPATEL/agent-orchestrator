@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from agent_router import bench
+from agent_router.suite import Source
 
 SUITES = Path(__file__).parent.parent / "suites"
 SUITE = SUITES / "basics"
@@ -48,7 +49,7 @@ def test_a_commit_becomes_a_task_that_does_not_reveal_it(tmp_path):
     head = subprocess.run(
         [*git, "rev-parse", "HEAD"], cwd=clone, check=True, capture_output=True, text=True
     )
-    source = bench.Source(
+    source = Source(
         repository="project", commit=head.stdout.strip(), tests=["test_grading.py"],
         dependencies=["installed"],
     )  # fmt: skip

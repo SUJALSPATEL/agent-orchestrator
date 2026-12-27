@@ -1,4 +1,6 @@
 description = "Changes that were made to a real project, github.com/SUJALSPATEL/Skimroom"
+# Goes up with every change to a task; see specifications/ and REQUIREMENTS.md.
+version = 2
 # The project's own checks, which the router runs.
 visible = [
     ["node", "node_modules/typescript/bin/tsc", "-p", "tsconfig.json", "--noEmit"],
@@ -51,6 +53,7 @@ dependencies = ["node_modules"]
 
 [[tasks]]
 name = "exact_numbers"
+version = 2
 category = "bugfix"
 prompt = "Optimizing an Anthropic request rewrites the whole body with JSON.parse and JSON.stringify, which silently changes numbers in unrelated fields that JavaScript cannot represent exactly, such as 12345678901234567890 or -0. Leave the body of such requests unchanged, byte for byte."
 check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/anthropic-transform.test.ts"]
@@ -59,6 +62,39 @@ repository = "Skimroom"
 commit = "9a4812a6f179dbf9aed0f16520002d33f4540134"
 tests = ["test/anthropic-transform.test.ts"]
 dependencies = ["node_modules"]
+
+[[tasks.amendments]]
+file = "test/anthropic-transform.test.ts"
+basis = "internal"
+reason = "Whether a refused request counts its tool results as examined is not documented anywhere. The public field only says how many were examined, and both looking at them before refusing and refusing first are right."
+old = '''
+    expect(outcome.record.examinedToolResults).toBe(0);
+    expect(outcome.record.optimizedToolResults).toBe(0);
+    // The same request'''
+new = '''
+    expect(outcome.record.optimizedToolResults).toBe(0);
+    // The same request'''
+
+[[tasks.criteria]]
+requirement = "A request with an integer beyond the safe range, or with -0, is not rewritten."
+basis = "task"
+source = "prompt: Leave the body of such requests unchanged, byte for byte."
+tests = ["preserves requests whose numbers cannot be re-serialized exactly: outcome.kind is unchanged"]
+[[tasks.criteria]]
+requirement = "The record of a request that is not rewritten reports no optimized tool results."
+basis = "contract"
+source = "README.md and docs/adr/0007: the record contains examined/eligible/optimized counts; `transformed` only if the body differs"
+tests = ["preserves requests whose numbers cannot be re-serialized exactly: optimizedToolResults is 0"]
+[[tasks.criteria]]
+requirement = "A request whose numbers are safe is still optimized."
+basis = "contract"
+source = "prompt speaks of `such requests` only; src/providers/anthropic-transform.ts and its tests before the change"
+tests = ["preserves requests whose numbers cannot be re-serialized exactly: transformed.kind is transformed"]
+[[tasks.criteria]]
+requirement = "Everything that the tests of the transformer demanded before still holds."
+basis = "contract"
+source = "test/anthropic-transform.test.ts before the change, which agents can read and run"
+tests = ["all other tests of test/anthropic-transform.test.ts"]
 
 [[tasks]]
 name = "read_only_statistics"
@@ -128,14 +164,80 @@ dependencies = ["node_modules"]
 
 [[tasks]]
 name = "json_tokens"
+version = 2
 category = "bugfix"
-prompt = "JSON compaction parses and serializes again, which loses data: duplicate keys disappear, integer-like keys are reordered, 1.10 becomes 1.1 and large integers are rounded. It should remove only the whitespace between tokens and keep every token exactly as it was written. Then large integers and -0 are no longer a reason to refuse. Invalid JSON must still be refused, and input without such whitespace is unchanged with the reason \"no-optimization-benefit\"."
+prompt = "JSON compaction parses and serializes again, which loses data: duplicate keys disappear, integer-like keys are reordered, 1.10 becomes 1.1 and large integers are rounded. It should remove only the whitespace between tokens and keep every token exactly as it was written. Then large integers and -0 are no longer a reason to refuse. Invalid JSON must still be refused, and input without such whitespace is unchanged with the reason \"no-optimization-benefit\". The metadata of the strategy has to stay true to its documentation."
 check = ["node", "node_modules/vitest/vitest.mjs", "run", "test/json-compaction.test.ts"]
 [tasks.source]
 repository = "Skimroom"
 commit = "34d40e762fe26bf6d9d91a819a70282fd62f3894"
 tests = ["test/helpers/json-text.ts", "test/json-compaction.test.ts"]
 dependencies = ["node_modules"]
+
+[[tasks.amendments]]
+file = "test/json-compaction.test.ts"
+basis = "contract"
+reason = "src/types.ts documents the field as `Semantic version of the strategy's behavior`, and the behavior changes, so the version has to. Nothing says by how much: 1.0.1, 1.1.0 and 2.0.0 can all be argued for."
+old = '''
+      name: "json-compaction",
+      version: "1.1.0",
+    });'''
+new = '''
+      name: "json-compaction",
+    });
+    const version = result.appliedStrategies[0]?.version ?? "";
+    expect(version).toMatch(/^[1-9]\d*\.\d+\.\d+$/);
+    expect(version).not.toBe("1.0.0");'''
+
+[[tasks.amendments]]
+file = "test/json-compaction.test.ts"
+basis = "internal"
+reason = "200,000 levels of nesting tell a loop from a recursion, not right from wrong. No depth is documented, and the code before the change fails from about 3,000 levels on without the task calling that a problem."
+old = '''
+  it("handles deep nesting", () => {
+    const depth = 200_000;
+    expect(compacted(apply(`${"[ ".repeat(depth)}${"] ".repeat(depth)}`))).toBe(
+      `${"[".repeat(depth)}${"]".repeat(depth)}`,
+    );
+  });
+'''
+new = ""
+
+[[tasks.criteria]]
+requirement = "Only the whitespace between tokens is removed; every token stays as it was written: duplicate keys, order of keys, spelling of numbers and escapes."
+basis = "task"
+source = "prompt: It should remove only the whitespace between tokens and keep every token exactly as it was written."
+tests = ["json-compaction: token preservation, keeps ... verbatim", "removes only insignificant whitespace from generated documents"]
+[[tasks.criteria]]
+requirement = "Large integers and -0 are compacted instead of refused."
+basis = "task"
+source = "prompt: Then large integers and -0 are no longer a reason to refuse."
+tests = ["keeps integers beyond MAX_SAFE_INTEGER verbatim", "keeps negative zero verbatim"]
+[[tasks.criteria]]
+requirement = "Invalid JSON is refused, also with a byte order mark, with other whitespace than JSON's four characters, and with numbers such as 01 and 1."
+basis = "task"
+source = "prompt: Invalid JSON must still be refused. The reason and message are those of the tests before the change."
+tests = ["json-compaction: malformed input"]
+[[tasks.criteria]]
+requirement = "Input without whitespace between tokens is unchanged, with the reason no-optimization-benefit."
+basis = "task"
+source = "prompt: input without such whitespace is unchanged with the reason `no-optimization-benefit`"
+tests = ["expectOnlyWhitespaceRemoved", "json-compaction: benefit analysis"]
+[[tasks.criteria]]
+requirement = "A document of some megabytes is compacted."
+basis = "contract"
+source = "CONTRIBUTING.md: Cover invalid input, no-benefit input, Unicode, and large input."
+tests = ["handles large input", "json-compaction: large input"]
+[[tasks.criteria]]
+requirement = "The version of the strategy is a semantic version and no longer 1.0.0."
+basis = "contract"
+source = "prompt: The metadata of the strategy has to stay true to its documentation. src/types.ts: Semantic version of the strategy's behavior."
+tests = ["reports applied strategy metadata and accurate byte statistics"]
+[[tasks.criteria]]
+requirement = "Everything else that the tests of the strategy demanded before still holds."
+basis = "contract"
+source = "test/json-compaction.test.ts before the change, which agents can read and run. Three of its tests state the old behavior and are gone: normalized numbers, and the refusal of -0 and of large integers."
+tests = ["all other tests of test/json-compaction.test.ts"]
 
 [[tasks]]
 name = "mcp_original"
