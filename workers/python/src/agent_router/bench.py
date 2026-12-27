@@ -4,7 +4,8 @@ Every attempt gets a fresh repository and its own data directory. Grading files
 are only added after the agent has finished, so it cannot fit its work to them.
 A task can also be a commit of a real project: agents start from the state
 before it, without the history that contains the solution, and the tests of that
-commit grade their work. Real agents cost money or subscription usage.
+commit grade their work. Real agents cost money or subscription usage, and only run
+in a container in which neither the solution nor the hidden tests exist.
 
 The question is what a *correct* result costs. Failed attempts are therefore part
 of the price of the successful ones.
@@ -30,6 +31,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -41,7 +43,8 @@ from pydantic import (
     model_validator,
 )
 
-from . import specification
+from . import image, isolation, readiness, specification
+from .readiness import Check, Readiness
 from .suite import Material, Suite, Task, command, create_repository
 
 
@@ -94,6 +97,7 @@ def total[N: (int, float)](values: Iterable[N | None]) -> N | None:
 
 
 # The router's results after which nothing is left open about its checks.
+SUITES = Path(__file__).resolve().parents[2] / "suites"
 CONCLUSIVE = ("passed", "fixed", "pre_existing_failures")
 
 
@@ -158,6 +162,12 @@ class Attempt(BaseModel):
     repairs: int = 0
     findings: int = 0
     note: str = ""
+    specification: dict = {}
+    """Version and fingerprint of what was asked for, and hash of the hidden tests."""
+    isolation: dict = {}
+    """What kept the agents and the checks from the rest of the computer."""
+    readiness: list[Check] = []
+    """What was looked at before the agents were allowed to start."""
 
     @model_validator(mode="before")
     @classmethod
@@ -253,11 +263,25 @@ class Conditions(BaseModel):
     """Hash of the program: versions do not change with every fix."""
     platform: str
     started: str
+    suite_version: int | None = None
+    specification: str = ""
+    """Fingerprint of that version. Results of different ones answer different questions."""
+    isolation: Literal["none", "container"] = "none"
+
+    @property
+    def version(self) -> int | None:
+        """Records from before there were versions only say a hash. Which version that
+        was is written down with the specification, not in the records."""
+        known = specification.versions(SUITES / self.suite)
+        named = [f.version for f in known if f.suite_hash and f.suite_hash == self.suite_hash]
+        return self.suite_version or next(iter(named), None)
 
     @property
     def comparable(self) -> tuple[str, ...]:
         build = self.router_build or "unknown build"
-        return self.suite, self.suite_hash, self.router, build, self.platform
+        version = f"version {self.version}" if self.version else "unknown version"
+        asked = f"{self.suite} {version}", self.specification[:16] or self.suite_hash
+        return *asked, self.router, build, self.platform, f"isolation: {self.isolation}"
 
 
 class Variant(BaseModel):
@@ -309,15 +333,14 @@ def _make_writable_and_retry(remove: Callable[[str], object], path: str, _: Exce
         remove(path)
 
 
-DIRECT = """
-[profiles.bench-direct]
-description = "One agent, one attempt"
-explore = "never"
-plan = "never"
-review = "never"
-max_repairs = 0
-max_review_repairs = 0
-"""
+DIRECT = {
+    "description": "One agent, one attempt",
+    "explore": "never",
+    "plan": "never",
+    "review": "never",
+    "max_repairs": 0,
+    "max_review_repairs": 0,
+}
 
 
 def configuration_file(router: str, env: dict[str, str]) -> Path:
@@ -338,44 +361,160 @@ def with_python(args: list[str]) -> list[str]:
 COPY = "import shutil, sys; shutil.copytree(sys.argv[1], sys.argv[2], dirs_exist_ok=True)"
 
 
+def toml(value: object) -> str:
+    """Python reads this format only. Tables become inline ones."""
+    if isinstance(value, dict):
+        return "{ " + ", ".join(f"{toml(str(k))} = {toml(v)}" for k, v in value.items()) + " }"
+    if isinstance(value, list):
+        return "[" + ", ".join(map(toml, value)) + "]"
+    return json.dumps(value, ensure_ascii=False)
+
+
+def in_container(line: list[str]) -> list[str]:
+    """Names of programs there. The router adds options that name every test to commands
+    it knows, but cannot see this one."""
+    line = ["python3" if part == "{python}" else part for part in line]
+    vitest = any("vitest" in part for part in line[:3])
+    named = any(part.startswith("--reporter") for part in line)
+    return [*line, "--reporter=verbose"] if vitest and not named else line
+
+
+def isolated_settings(own: dict, task: Task, cell_file: Path, agents: list[str]) -> dict:
+    """The user's choices, with every process that touches the workspace in a container.
+    Agents that are not named do not exist: otherwise one could take over on this
+    computer. Nor are checks looked for, which would run here."""
+    settings = {k: v for k, v in own.items() if k not in ("agents", "providers", "server")}
+    settings["verify"] = {
+        "autodetect": False,
+        "commands": [
+            [*isolation.wrapper("check", cell_file), "--", *in_container(line)]
+            for line in task.visible
+        ],
+    }
+    settings["agents"] = {}
+    for name in agents:
+        provider = isolation.PROVIDERS.get(name)
+        if provider is None:
+            continue
+        chosen = dict(own.get("agents", {}).get(name, {}))
+        options = {k: v for k, v in chosen.pop("options", {}).items() if k != "executable"}
+        command, *args = isolation.wrapper("agent", cell_file)
+        settings["agents"][name] = chosen | {
+            "enabled": True, "adapter": "worker", "command": command, "args": args,
+            "pass_env": [], "options": options | {"capabilities": provider.capabilities},
+        }  # fmt: skip
+    return settings
+
+
 def prepare(
-    router: str, task: Task, variant: Variant, temp: Path, material: Material
-) -> tuple[list[str], dict]:
-    """Options and environment for the variant. The user's configuration stays as it is."""
+    router: str, task: Task, variant: Variant, temp: Path, material: Material,
+    cell_file: Path | None = None, agents: list[str] | None = None,
+) -> tuple[list[str], dict]:  # fmt: skip
+    """Options and environment for the variant. The user's configuration stays as it is.
+    With `cell_file`, `agents` and checks run in containers."""
     env = {**os.environ, "ROUTER_DATA_DIR": str(temp / "data")}
     replay = variant.kind == "replay"
     direct = variant.kind == "direct" or replay
-    if direct or task.visible:
+    if direct or task.visible or cell_file:
         own = configuration_file(router, env)
         # A replay must not be able to reach agents that cost something.
-        text = own.read_text("utf-8") if own.is_file() and not replay else ""
-        if task.visible:
-            text = re.sub(r"(?ms)^\[verify\].*?(?=^\[|\Z)", "", text)
-            # JSON's notation for lists of strings is also TOML's.
-            commands = json.dumps([with_python(args) for args in task.visible])
-            text += f"\n[verify]\ncommands = {commands}\n"
+        settings = tomllib.loads(own.read_text("utf-8")) if own.is_file() and not replay else {}
+        if cell_file:
+            settings = isolated_settings(settings, task, cell_file, agents or [])
+        elif task.visible:
+            settings["verify"] = {"commands": [with_python(args) for args in task.visible]}
             if copies := material.dependencies():
                 setup = [[sys.executable, "-c", COPY, str(a), b] for a, b in copies]
-                text += f"setup = {json.dumps(setup)}\n"
+                settings["verify"]["setup"] = setup
         if replay:
             files = temp / "replay"
             files.mkdir()
             if variant.name == "solution":
                 material.solve(files)
-            place = json.dumps(str(files))
-            text += (
-                '\n[agents.replay]\nenabled = true\nadapter = "worker"\n'
-                f"command = {json.dumps(sys.executable)}\n"
-                'args = ["-m", "agent_router.replay"]\ncost_tier = "free"\n'
-                f'options = {{ capabilities = ["file_editing"], files = {place} }}\n'
-            )
+            settings.setdefault("agents", {})["replay"] = {
+                "enabled": True, "adapter": "worker", "command": sys.executable,
+                "args": ["-m", "agent_router.replay"], "cost_tier": "free",
+                "options": {"capabilities": ["file_editing"], "files": str(files)},
+            }  # fmt: skip
+        if direct:
+            settings.setdefault("profiles", {})["bench-direct"] = DIRECT
         (temp / "config").mkdir()
-        (temp / "config" / "config.toml").write_text(text + (DIRECT if direct else ""), "utf-8")
+        text = "".join(f"{toml(name)} = {toml(value)}\n" for name, value in settings.items())
+        (temp / "config" / "config.toml").write_text(text, "utf-8")
         env["ROUTER_CONFIG_DIR"] = str(temp / "config")
     if direct:
         agent = "replay" if replay else variant.name
         return ["--profile", "bench-direct", "--agent", agent], env
     return [f"--{variant.kind}", variant.name], env
+
+
+def participants(router: str, variant: Variant, temp: Path) -> list[str]:
+    """Agents that a variant may use. A replay is no agent: it copies files."""
+    if variant.kind != "profile":
+        return [] if variant.kind == "replay" else [variant.name]
+    env = {**os.environ, "ROUTER_DATA_DIR": str(temp / "data")}
+    file = configuration_file(router, env)
+    own = tomllib.loads(file.read_text("utf-8")) if file.is_file() else {}
+    return sorted(name for name, a in own.get("agents", {}).items() if a.get("enabled"))
+
+
+@dataclass
+class Stage:
+    """Everything that an attempt needs, before anybody has worked on it."""
+
+    temp: Path
+    repo: Path
+    material: Material
+    options: list[str]
+    env: dict[str, str]
+    spec: specification.Specification | None
+    cell: isolation.Cell | None
+    gate: Readiness
+
+
+@contextmanager
+def stage(
+    router: str, folder: Path, suite: Suite, task: Task, variant: Variant,
+    sources: Path | None, isolated: bool, attempt_id: str, timeout: float,
+) -> Iterator[Stage]:  # fmt: skip
+    """For real agents this also looks whether they may start, see `readiness`."""
+    paid = variant.kind != "replay"
+    with scratch_directory() as temp:
+        repo, material = temp / "repo", Material(task, folder, sources)
+        create_repository(material, repo)
+        spec, cell, missing = None, None, ""
+        with suppress(OSError, RuntimeError):
+            spec = specification.specify(task, folder, sources)
+        agents = participants(router, variant, temp)
+        if isolated:
+            try:
+                if spec is None:
+                    raise LookupError("the files of the task could not be read")
+                shutil.copytree(repo / ".git", temp / "baseline")
+                cell = isolation.Cell(
+                    attempt=attempt_id, image=image.find(spec), folder=temp,
+                    baseline=temp / "baseline", seconds=int(timeout),
+                    providers={a: p for a, p in isolation.PROVIDERS.items() if a in agents},
+                )  # fmt: skip
+                (temp / "cell.json").write_text(cell.model_dump_json(), "utf-8")
+            except FileNotFoundError:
+                missing = "Docker is not installed"
+            except (LookupError, OSError, subprocess.TimeoutExpired) as e:
+                missing = str(e.args[0] if e.args else e)
+        file = temp / "cell.json" if isolated else None
+        options, env = prepare(router, task, variant, temp, material, file, agents)
+        try:
+            gate = Readiness()
+            if paid:
+                gate = readiness.examine(
+                    router, folder, suite, task, material, repo, env, agents, cell, missing, spec
+                )
+            elif missing:
+                raise RuntimeError(missing)
+            yield Stage(temp, repo, material, options, env, spec, cell, gate)
+        finally:
+            if cell and (left := isolation.close(cell)):
+                print(f"could not be removed: {' '.join(left)}", file=sys.stderr)
 
 
 def last_line(output: str) -> dict:
@@ -452,16 +591,31 @@ def plain(text: str) -> str:
     return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text).strip()
 
 
+def grade(ready: Stage, task: Task, graded: Path) -> subprocess.CompletedProcess[str]:
+    """Only now do the hidden tests come into being, after the last agent has ended. In
+    isolation they never enter the workspace, but a copy of it in another container."""
+    if ready.cell is None:
+        ready.material.grade(graded)
+        return command(with_python(task.check), graded, grading_environment(), 600)
+    hidden = ready.temp / "hidden"
+    hidden.mkdir()
+    ready.material.add_tests(hidden)
+    line = isolation.check_command(ready.cell, graded, in_container(task.check), hidden)
+    return command(line, ready.temp, None, 600)
+
+
 def attempt(
-    router: str, suite: Path, task: Task, variant: Variant, timeout: float,
+    router: str, folder: Path, suite: Suite, task: Task, variant: Variant, timeout: float,
     sources: Path | None = None, windows: Windows | None = None,
-    benchmark_id: str = "", evidence: Path | None = None,
+    benchmark_id: str = "", evidence: Path | None = None, isolated: bool = False,
 ) -> Attempt:  # fmt: skip
     """`windows` carries what is known about subscriptions from one attempt to the
-    next. The change and all results are kept below `evidence`."""
+    next. The change and all results are kept below `evidence`. Real agents are always
+    `isolated`, and do not start unless everything about that has been shown to work."""
+    isolated = isolated or variant.kind != "replay"
     windows = {} if windows is None else windows
     result = Attempt(
-        format=2, benchmark_id=benchmark_id, attempt_id=uuid.uuid4().hex[:12],
+        format=3, benchmark_id=benchmark_id, attempt_id=uuid.uuid4().hex[:12],
         task=task.name, variant=str(variant), category=task.category, state="unknown",
         started=now(), seconds=0,
     )  # fmt: skip
@@ -472,12 +626,22 @@ def attempt(
             folder.mkdir(parents=True, exist_ok=True)
             (folder / name).write_text(text, "utf-8", newline="\n")
 
-    with scratch_directory() as temp:
-        repo = temp / "repo"
-        material = Material(task, suite, sources)
-        create_repository(material, repo)
-        options, env = prepare(router, task, variant, temp, material)
+    with stage(
+        router, folder, suite, task, variant, sources, isolated, result.attempt_id, timeout
+    ) as ready:
+        repo, cell, env = ready.repo, ready.cell, ready.env
+        if spec := ready.spec:
+            result.specification = {
+                "suite_version": suite.version, "version": spec.version,
+                "fingerprint": spec.fingerprint, "hidden_tests": spec.hidden_manifest,
+                "baseline": spec.baseline["snapshot"],
+            }  # fmt: skip
+        result.isolation = cell.describe() if cell else {"kind": "none"}
+        result.readiness = ready.gate.checks
         paid = variant.kind != "replay"
+        if paid and not ready.gate.ready:
+            result.state, result.note = "refused", "\n".join(ready.gate.reasons())
+            return result
         if paid:
             windows.update(quota(router, repo, env))
         started = time.monotonic()
@@ -488,7 +652,7 @@ def attempt(
 
         run: dict = {}
         try:
-            done = step("run", task.prompt, *options)
+            done = step("run", task.prompt, *ready.options)
             run = last_line(done.stdout)
             # The plan is the agents' work; a person would normally let it pass.
             while run.get("state") == "awaiting_plan_approval":
@@ -527,9 +691,8 @@ def attempt(
         final = ask(router, ["inspect", run["id"]], repo, env)
         result.state = (final.get("run") or run)["state"]
         keep("run.json", json.dumps(final, indent=1))
-        material.grade(graded)
         try:
-            check = command(with_python(task.check), graded, grading_environment(), 600)
+            check = grade(ready, task, graded)
         except subprocess.TimeoutExpired:
             result.note = (
                 f"{result.note}\nthe hidden check timed out, so it decided nothing".strip()
@@ -537,6 +700,10 @@ def attempt(
             return result
         output = plain(check.stdout + check.stderr)
         keep("hidden.txt", output)
+        if cell and check.returncode in isolation.UNDECIDED:
+            why = f"the hidden check ended with code {check.returncode}, so it decided nothing"
+            result.note = f"{result.note}\n{why}: {output[-300:]}".strip()
+            return result
         result.hidden_tests_pass = check.returncode == 0
         if not result.hidden_tests_pass:
             result.note = f"{result.note}\n{output[-300:]}".strip()
@@ -765,6 +932,14 @@ def report(files: list[Path], together: bool = False) -> str:
                 title = f"Benchmark {name}, started {conditions.started}\n"
                 title += ", ".join(conditions.comparable)
             parts.append(f"{title}\n\n{summary(group)}")
+    for suite, version in sorted({(c.suite, c.version) for c, _ in found if c and c.version}):
+        later = [f for f in specification.versions(SUITES / suite) if f.version > version]
+        if later:
+            changes = " ".join(f"Version {f.version}: {f.note}" for f in later)
+            parts.append(
+                f"Results of {suite} version {version} belong to an earlier benchmark and cannot "
+                f"be compared with later ones. {changes}"
+            )
     if any(a.format < 2 for _, group in found for a in group):
         parts.append(
             "Some of these records are from the first version of router-bench. It did not record "
@@ -794,6 +969,18 @@ def main() -> None:
         help="also append every attempt as JSON lines, "
         "and keep each change and its results in a directory of that name",
     )
+    run.add_argument("--isolated", action="store_true",
+                     help="use containers for a replay too; real agents always do")  # fmt: skip
+    ready = commands.add_parser("ready", help="say whether real agents may start; this is free")
+    ready.add_argument("suite", type=Path, help="directory containing suite.toml")
+    ready.add_argument(
+        "variants", nargs="+", type=Variant.parse, metavar="profile:X|agent:X|direct:X"
+    )
+    ready.add_argument("--router", default="router", help="path of the router program")
+    images = commands.add_parser("image", help="build what agents run in; downloads about 1 GB")
+    images.add_argument("suite", type=Path, help="directory containing suite.toml")
+    login = commands.add_parser("login", help="sign an agent in for isolated runs only")
+    login.add_argument("agent", choices=sorted(isolation.PROVIDERS))
     checked = commands.add_parser("check", help="test the tasks of a suite; this is free")
     checked.add_argument("suite", type=Path, help="directory containing suite.toml")
     checked.add_argument("--jobs", type=int, default=2, help="tasks to check at once")
@@ -801,7 +988,7 @@ def main() -> None:
     frozen.add_argument("suite", type=Path, help="directory containing suite.toml")
     frozen.add_argument("--sources", type=Path, help="directory of your clones")
     frozen.add_argument("--note", default="", help="what changed, and why")
-    for command_parser in (run, checked):
+    for command_parser in (run, checked, ready, images):
         command_parser.add_argument("--task", action="append", help="only this task; repeatable")
         command_parser.add_argument("--sources", type=Path, help="directory of your clones")
     args = parser.parse_args()
@@ -811,6 +998,11 @@ def main() -> None:
         except (OSError, ValueError) as e:
             parser.error(str(e))
         return
+    if args.action == "login":
+        shown = isolation.docker("image", "ls", "--quiet", "--filter", f"label={image.RECIPE}")
+        if not (found := shown.stdout.split()):
+            parser.error("there is no image yet; run `router-bench image` first")
+        sys.exit(subprocess.run(image.login_command(args.agent, found[0])).returncode)
     try:
         suite = Suite.read(args.suite)
     except (OSError, tomllib.TOMLDecodeError, ValidationError) as e:
@@ -832,10 +1024,43 @@ def main() -> None:
         for task, problem in zip(suite.tasks, problems, strict=True):
             print(f"{task.name}: {problem or 'ok'}")
         sys.exit(1 if any(problems) else 0)
+    if args.action == "image":
+        built = {}
+        for task in suite.tasks:
+            spec = specification.specify(task, folder, sources)
+            if image.name(spec) not in built:
+                built[image.name(spec)] = image.build(spec, Material(task, folder, sources))
+                print(image.name(spec))
+        return
     router = shutil.which(args.router)
     if router is None:
         parser.error(f"{args.router} was not found")
     router = str(Path(router).resolve())
+
+    if args.action == "ready":
+        good = True
+        for task in suite.tasks:
+            for variant in args.variants:
+                attempt_id = uuid.uuid4().hex[:12]
+                with stage(
+                    router, folder, suite, task, variant, sources, True, attempt_id, 600
+                ) as s:
+                    good = good and s.gate.ready
+                    print(f"{variant} {task.name}: {'ready' if s.gate.ready else 'refused'}")
+                    for c in s.gate.checks:
+                        print(f"  {c.status:10} {c.name}: {c.detail}")
+        sys.exit(0 if good else 1)
+
+    fingerprint = ""
+    with suppress(ValueError, OSError):
+        fingerprint = specification.load(folder, suite.version).fingerprint
+    if args.output and args.output.exists():
+        for conditions, _ in read_results([args.output]):
+            if conditions is None or conditions.specification != fingerprint:
+                parser.error(
+                    f"{args.output} has results of another version of the benchmark, which "
+                    "stay as they are; choose another file"
+                )
 
     def save(record: BaseModel) -> None:
         if args.output:
@@ -843,9 +1068,13 @@ def main() -> None:
                 file.write(record.model_dump_json() + "\n")
 
     benchmark_id = uuid.uuid4().hex[:12]
+    # Within one invocation everything runs under the same conditions.
+    isolated = args.isolated or any(v.kind != "replay" for v in args.variants)
     evidence = args.output and args.output.with_name(f"{args.output.stem}-evidence")
     save(Conditions(
-        format=2, benchmark_id=benchmark_id, suite=folder.name,
+        format=3, benchmark_id=benchmark_id, suite=folder.name,
+        suite_version=suite.version, specification=fingerprint,
+        isolation="container" if isolated else "none",
         suite_hash=suite_hash(args.suite),
         router=command([router, "--version"], Path.cwd()).stdout.strip(),
         router_build=hashlib.sha256(Path(router).read_bytes()).hexdigest()[:16],
@@ -858,8 +1087,8 @@ def main() -> None:
         for task in suite.tasks:
             for variant in args.variants:
                 result = attempt(
-                    router, folder, task, variant, args.timeout, sources, windows,
-                    benchmark_id, evidence,
+                    router, folder, suite, task, variant, args.timeout, sources, windows,
+                    benchmark_id, evidence, isolated,
                 )  # fmt: skip
                 attempts.append(result)
                 verdict = "accepted" if result.accepted else "; ".join(result.missing())
@@ -867,6 +1096,8 @@ def main() -> None:
                 print(f"{variant} {task.name}: {mark} [{result.seconds:.0f} s]", file=sys.stderr)
                 save(result)
     print(summary(attempts))
+    if any(a.state == "refused" for a in attempts):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

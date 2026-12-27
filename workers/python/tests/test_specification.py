@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_router import specification
+from agent_router import bench, specification
 from agent_router.suite import Amendment, Material, Source, Suite, Task, create_repository
 
 SUITES = Path(__file__).parent.parent / "suites"
@@ -180,3 +180,44 @@ def test_a_snapshot_does_not_contain_what_came_later(tmp_path):
     spec = specification.specify(task, tmp_path, tmp_path / "clones")
     found = specification.manifest(repo, leave_out=(".git",))
     assert specification.sha256(specification.canonical(found)) == spec.baseline["snapshot"]
+
+
+def test_results_belong_to_the_version_they_were_obtained_with(tmp_path, monkeypatch, capsys):
+    """Old records say nothing about versions, and stay as they are."""
+    old, new = specification.versions(SUITES / "history")
+    common = {"router": "r", "router_build": "b", "platform": "p", "started": "s"}
+    first = bench.Conditions(suite="history", suite_hash=old.suite_hash, **common)
+    later = bench.Conditions(
+        format=3, benchmark_id="n", suite="history", suite_hash="h", suite_version=2,
+        specification=new.fingerprint, **common,
+    )  # fmt: skip
+    assert (first.version, later.version) == (1, 2)
+    assert first.comparable != later.comparable
+    assert later.model_copy(update={"isolation": "container"}).comparable != later.comparable
+
+    def record(name, conditions):
+        attempt = bench.Attempt(
+            format=3, attempt_id=name, benchmark_id=conditions.benchmark_id, task="exact_numbers",
+            variant="direct:x", state="completed", seconds=1, sessions=1,
+        )  # fmt: skip
+        file = tmp_path / f"{name}.jsonl"
+        file.write_text(f"{conditions.model_dump_json()}\n{attempt.model_dump_json()}\n", "utf-8")
+        return file
+
+    files = [record("old", first), record("new", later)]
+    text = bench.report(files)
+    assert "history version 1" in text and "history version 2" in text
+    assert "version 1 belong to an earlier benchmark" in text and new.note in text
+    assert "version 2 belong" not in text
+    with pytest.raises(ValueError, match="different conditions"):
+        bench.report(files, together=True)
+
+    # Nothing is added to a file with results of another version.
+    before = files[0].read_bytes()
+    line = ["router-bench", "run", str(SUITES / "history"), "replay:nothing",
+            "--task", "exact_numbers", "--router", "git", "--output", str(files[0])]  # fmt: skip
+    monkeypatch.setattr("sys.argv", line)
+    with pytest.raises(SystemExit):
+        bench.main()
+    assert "another version of the benchmark" in capsys.readouterr().err
+    assert files[0].read_bytes() == before

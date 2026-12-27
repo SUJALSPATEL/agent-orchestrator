@@ -3,11 +3,12 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
-from agent_router import bench
+from agent_router import bench, readiness
 from agent_router.suite import Source
 
 SUITES = Path(__file__).parent.parent / "suites"
@@ -126,6 +127,17 @@ def attempted(monkeypatch, tmp_path):
             (cwd / "pages.py").write_text(text)
             return subprocess.CompletedProcess(args, 0, '{"type":"note"}\n' + json.dumps(run), "")
 
+        @contextmanager
+        def stage(router, folder, suite, task, variant, *_):
+            """Without a container. What decides about those has tests of its own."""
+            with bench.scratch_directory() as temp:
+                material = bench.Material(task, folder, None)
+                bench.create_repository(material, temp / "repo")
+                checks = [{"name": name, "status": "passed"} for name in readiness.CONDITIONS]
+                gate = readiness.Readiness.model_validate({"checks": checks})
+                yield bench.Stage(temp, temp / "repo", material, [], {}, None, None, gate)
+
+        monkeypatch.setattr(bench, "stage", stage)
         monkeypatch.setattr(bench, "command", fake)
         monkeypatch.setenv("MY_SECRET", "x")
         task = bench.Task(
@@ -133,7 +145,16 @@ def attempted(monkeypatch, tmp_path):
         )
         variant = bench.Variant.parse("agent:x")
         kept = tmp_path / "evidence"
-        return bench.attempt("router", SUITE, task, variant, 5, benchmark_id="b1", evidence=kept)
+        return bench.attempt(
+            "router",
+            SUITE,
+            bench.Suite.read(SUITE),
+            task,
+            variant,
+            5,
+            benchmark_id="b1",
+            evidence=kept,
+        )
 
     return attempt
 
