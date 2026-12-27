@@ -308,7 +308,7 @@ def close(cell: Cell) -> list[str]:
 
 # How the router shows the command that `prepare` has put before each check.
 CHECK = re.compile(
-    r"""(?:"[^"\n]*"|\S+) -I -m agent_router\.isolation check (?:"[^"\n]*"|\S+) -- """
+    r"""(?:"[^"\n]*"|[^\s"'`]+) -I -m agent_router\.isolation check (?:"[^"\n]*"|\S+) -- """
 )
 
 

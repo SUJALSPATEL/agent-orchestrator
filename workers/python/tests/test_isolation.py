@@ -131,7 +131,11 @@ def test_a_hole_in_the_boundary_is_noticed(cell, monkeypatch, hole, found):
         if hole == "place":
             target = isolation.spellings(cell.folder.resolve())[-1 if os.name == "nt" else 0]
             return [*mounts, f"--mount=type=bind,src={cell.folder.resolve()},dst={target}"]
-        return [*mounts, "--user=0:0"] if hole == "root" else mounts
+        if hole == "root":
+            # Without its capabilities, root is a stranger to files of others.
+            place.chmod(0o777)
+            return [*mounts, "--user=0:0"]
+        return mounts
 
     monkeypatch.setattr(isolation, "workspace", careless)
     findings = isolation.probe(cell, {}, network=network)
@@ -385,12 +389,14 @@ def test_paths_and_commands_of_the_host_do_not_reach_prompts(tmp_path):
     cell = isolation.Cell(attempt="a", image="i", folder=tmp_path / "with space")
     relay = isolation.Relay(cell)
     relay.place = str(tmp_path / "with space" / "tree")
-    check = " ".join(
-        f'"{w}"' if " " in w else w for w in isolation.wrapper("check", cell.folder / "cell.json")
-    )
+    line = isolation.wrapper("check", cell.folder / "cell.json")
+    check = " ".join(f'"{w}"' if " " in w else w for w in line)
     log = os.path.join(relay.place, ".git", "check-logs", "1.log")
     text = relay.inward(f"`{check} -- npm test` failed, see {log}.\n{cell.folder}")
     assert text == "`npm test` failed, see /work/.git/check-logs/1.log.\n/elsewhere"
+    for program in ("/usr/bin/python3", '"C:\\a b\\python.exe"'):
+        shown = f"`{program} -I -m agent_router.isolation check /tmp/cell.json -- npm test`"
+        assert relay.inward(shown) == "`npm test`"
     assert relay.outward("/work/src/a.ts") == str(Path(relay.place) / "src" / "a.ts")
     assert relay.outward("/etc/passwd") == "/etc/passwd"
 

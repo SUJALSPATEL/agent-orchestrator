@@ -104,5 +104,6 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          uv run pytest tests/test_isolation.py -rs --durations=5 2>&1 |
+          uv run pytest tests/test_isolation.py -v -rs --durations=5 2>&1 |
             tee test.txt || { grep -E '^E  |^FAILED|^ERROR' test.txt | cut -c1-600 | head -27 | paste -sd'~' - | sed 's/~/%0A/g; s/^/::error::/'; exit 1; }
+          grep -E '(real_codex|whole_attempt).* (PASSED|SKIPPED)|^=+ .*passed' test.txt | sed 's/^/::notice::/'
